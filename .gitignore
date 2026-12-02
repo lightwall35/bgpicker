@@ -7,6 +7,11 @@ __pycache__/
 /dynamic/*
 !/dynamic/.gitkeep
 
+# Local layered wallpaper assets (keep sample scene tracked)
+/layered/*
+!/layered/.gitkeep
+!/layered/pastel-girls/
+
 # Local conversation log
 /conversation.md
 
