@@ -30,8 +30,10 @@ use bgpicker_core::{
     read_splash_header, retire_startup_placeholders, write_splash_bin_from_packed,
 };
 pub use bgpicker_core::list_videos_sorted;
+use bgpicker_gfx::layered::{render_composite_rgba, LayeredSceneSpec};
 use bgpicker_gfx::{FrameInput, FrameModeTargets, KawaseSettings, LayerTargets, PixelFormat, TransitionSpec};
 
+use crate::layered::{self, Scene};
 use crate::renderer::{to_gfx_parallax, to_gfx_transition, RendererBackend};
 use crate::video::VideoBackend;
 
@@ -42,6 +44,7 @@ pub struct SharedStatusSnapshot {
     pub engine: EngineKind,
     pub mode: WallpaperMode,
     pub current_wallpaper: Option<PathBuf>,
+    pub current_layered: Option<PathBuf>,
     pub video_mode: VideoMode,
     pub current_video: Option<PathBuf>,
     pub backdrop_parallax: bool,
@@ -113,6 +116,11 @@ impl DaemonActorHandle {
                     Err(err) => Response::err(err.to_string()),
                 }
             }
+            Request::LayeredCatalog => {
+                Response::ok(ResponseData::Catalog(layered::build_catalog(
+                    &self.project_dir, &self.paths.cache_dir,
+                )))
+            }
             Request::Catalog {
                 image_dir,
                 video_dir,
@@ -168,6 +176,7 @@ impl DaemonActorHandle {
             engine: snap.engine,
             mode: snap.mode,
             current_wallpaper: snap.current_wallpaper,
+            current_layered: snap.current_layered,
             video_mode: snap.video_mode,
             current_video: snap.current_video,
             backdrop_parallax: snap.backdrop_parallax,
@@ -206,6 +215,7 @@ impl DaemonActor {
             engine: persisted.engine,
             mode: persisted.mode,
             current_wallpaper: persisted.current_wallpaper.clone(),
+            current_layered: persisted.layered_wallpaper.clone(),
             video_mode: persisted.video_mode,
             current_video: persisted.video_wallpaper.clone(),
             backdrop_parallax: persisted.backdrop_parallax.is_on(),
@@ -302,6 +312,7 @@ struct ActorRunner {
 enum StartupSeedKind {
     Full { wallpaper: PathBuf },
     Video { seeded: bool },
+    Layered { seeded: bool },
 }
 
 impl ActorRunner {
@@ -311,6 +322,7 @@ impl ActorRunner {
             .update_settings(to_gfx_parallax(self.config.parallax), KawaseSettings::default());
         let (fg_parallax, bg_parallax) = match self.state.engine {
             EngineKind::Simple => (false, false),
+            EngineKind::Layered => (true, self.state.backdrop_parallax.is_on()),
             EngineKind::Full => (
                 self.state.mode == WallpaperMode::Parallax,
                 self.state.backdrop_parallax.is_on(),
@@ -326,6 +338,9 @@ impl ActorRunner {
         let _ = self
             .renderer
             .set_mode(bg_parallax, Some(0), LayerTargets::BackdropOnly);
+        let _ = self
+            .renderer
+            .set_overview_open(self.niri_state.overview_open);
     }
 
     fn publish_snapshot(&self, busy: bool) {
@@ -334,6 +349,7 @@ impl ActorRunner {
                 engine: self.state.engine,
                 mode: self.state.mode,
                 current_wallpaper: self.state.current_wallpaper.clone(),
+                current_layered: self.state.layered_wallpaper.clone(),
                 video_mode: self.state.video_mode,
                 current_video: self.state.video_wallpaper.clone(),
                 backdrop_parallax: self.state.backdrop_parallax.is_on(),
@@ -382,8 +398,11 @@ impl ActorRunner {
         self.niri_connected = connected;
         self.niri_state = next;
 
-        if self.niri_state.overview_open != prev_overview {
+        if self.niri_state.overview_open != prev_overview || !prev_connected {
             self.video.set_overview_open(self.niri_state.overview_open);
+            let _ = self
+                .renderer
+                .set_overview_open(self.niri_state.overview_open);
         }
 
         if !connected {
@@ -406,6 +425,7 @@ impl ActorRunner {
 
         let any_parallax = match self.state.engine {
             EngineKind::Simple => false,
+            EngineKind::Layered => true,
             EngineKind::Full => {
                 self.state.mode == WallpaperMode::Parallax || self.state.backdrop_parallax.is_on()
             }
@@ -469,6 +489,17 @@ impl ActorRunner {
                 Ok(()) => Response::ok_empty(),
                 Err(e) => Response::err(e),
             },
+            Request::ApplyLayered { path, only_if_active } => {
+                if only_if_active && self.state.engine != EngineKind::Layered {
+                    return Response::err("layered engine is no longer active");
+                }
+                match Scene::load_for_project(&self.project_dir, &path)
+                    .and_then(|scene| self.cmd_apply_layered(scene, false))
+                {
+                    Ok(()) => Response::ok_empty(),
+                    Err(e) => Response::err(e),
+                }
+            }
             Request::SetMode { mode, backdrop } => match self.cmd_set_mode(mode, backdrop) {
                 Ok(()) => Response::ok(ResponseData::Message(self.state.mode.as_str().into())),
                 Err(e) => Response::err(e),
@@ -526,6 +557,7 @@ impl ActorRunner {
             Request::Ping => Response::ok(ResponseData::Pong),
             Request::Status
             | Request::ResolveTransition { .. }
+            | Request::LayeredCatalog
             | Request::Catalog { .. } => Response::err("unexpected read request in actor"),
         }
     }
@@ -598,6 +630,7 @@ impl ActorRunner {
         self.startup_seed = None;
         self.restored_once = true;
         let res = match self.state.engine {
+            EngineKind::Layered => self.restore_layered(),
             EngineKind::Video => {
                 if let Err(err) = self.cmd_apply_video(None, None, true, BackdropOverride::Keep) {
                     log::warn!("BgPicker: video restore failed ({err}); falling back to static");
@@ -717,6 +750,18 @@ impl ActorRunner {
                 self.startup_seed = Some(StartupSeedKind::Video { seeded: false });
                 Ok("unseeded")
             }
+            EngineKind::Layered => {
+                if let Ok(scene) = self.default_layered_scene() {
+                    let _ = self.renderer.set_progress(None, 0.5, Some(0));
+                    if self.apply_layered_inner(scene, true, false).is_ok() {
+                        self.startup_seed = Some(StartupSeedKind::Layered { seeded: true });
+                        self.wait_and_retire_startup_placeholder();
+                        return Ok("seeded");
+                    }
+                }
+                self.startup_seed = Some(StartupSeedKind::Layered { seeded: false });
+                Ok("unseeded")
+            }
             EngineKind::Simple => {
                 self.startup_seed = None;
                 Ok("unseeded")
@@ -732,6 +777,47 @@ impl ActorRunner {
             return Ok(());
         }
         match seed {
+            StartupSeedKind::Layered { seeded } => {
+                self.restored_once = true;
+                if !seeded {
+                    self.restore_layered()?;
+                    self.wait_and_retire_startup_placeholder();
+                    return Ok(());
+                }
+                if self.niri_connected {
+                    let dur = self.config.parallax.duration_ms;
+                    for (name, &progress) in &self.last_output_progress {
+                        if (progress - 0.5).abs() > 1e-5 {
+                            let _ = self.renderer.set_progress(
+                                Some(name.clone()),
+                                progress,
+                                Some(dur),
+                            );
+                        }
+                    }
+                }
+                if self.state.placeholder_cache {
+                    if let Ok(scene) = self.default_layered_scene() {
+                        let dst = self.target_splash_pixel_size();
+                        let bin = self.paths.startup_splash_fg_bin_file();
+                        let splash_target = (!splash_matches_size(&bin, dst.0, dst.1)).then_some(
+                            SplashBinTarget {
+                                bin_path: bin,
+                                dst_size: dst,
+                                frame: None,
+                            },
+                        );
+                        spawn_layered_placeholder_cache_update(
+                            &self.paths,
+                            scene.spec,
+                            scene.preview,
+                            splash_target,
+                        );
+                    }
+                }
+                retire_startup_placeholders(&self.paths, &[]);
+                Ok(())
+            }
             StartupSeedKind::Full { wallpaper } => {
                 self.restored_once = true;
                 let fg_parallax = self.state.mode == WallpaperMode::Parallax;
@@ -792,6 +878,7 @@ impl ActorRunner {
     fn cmd_restore(&mut self) -> Result<(), String> {
         self.restored_once = true;
         let res = match self.state.engine {
+            EngineKind::Layered => self.restore_layered(),
             EngineKind::Video => {
                 if self.state.current_video_available(&self.project_dir).is_some() {
                     self.cmd_apply_video(None, None, true, BackdropOverride::Keep)
@@ -872,7 +959,7 @@ impl ActorRunner {
         let target_mode = match target_engine {
             EngineKind::Simple => WallpaperMode::Awww,
             EngineKind::Full => requested_mode.unwrap_or(self.state.mode),
-            EngineKind::Video => return Err("internal error: video engine in apply_static".into()),
+            EngineKind::Video | EngineKind::Layered => return Err("internal error: non-static engine in apply_static".into()),
         };
 
         let target_backdrop = match target_engine {
@@ -882,7 +969,7 @@ impl ActorRunner {
                 requested_mode.is_some() || self.state.engine == EngineKind::Video,
                 target_mode == WallpaperMode::Parallax,
             ),
-            EngineKind::Video => return Err("internal error: video engine in apply_static".into()),
+            EngineKind::Video | EngineKind::Layered => return Err("internal error: non-static engine in apply_static".into()),
         };
 
         let resolved = resolve_transition(
@@ -949,7 +1036,7 @@ impl ActorRunner {
             .filter(|p| p.is_file())
             .ok_or_else(|| "BgPicker: select an existing wallpaper first".to_string())?;
 
-        if self.state.engine == EngineKind::Video {
+        if matches!(self.state.engine, EngineKind::Video | EngineKind::Layered) {
             return self.cmd_apply_static(&wp, Some(target_mode), false, EngineKind::Full, backdrop);
         }
 
@@ -1217,11 +1304,104 @@ impl ActorRunner {
             .unwrap_or((2560, 1600))
     }
 
+    fn default_layered_scene(&self) -> Result<Scene, String> {
+        if let Some(scene) = self.state.layered_wallpaper.as_deref()
+            .and_then(|path| Scene::load_for_project(&self.project_dir, path).ok())
+        {
+            return Ok(scene);
+        }
+        layered::candidate_paths(&self.project_dir).into_iter()
+            .find_map(|path| Scene::load(&path).ok())
+            .ok_or_else(|| "BgPicker: no valid layered scenes; use apply-layered <directory>".into())
+    }
+
+    fn static_wallpaper_for_switch(&self) -> Result<PathBuf, String> {
+        self.state.current_wallpaper.clone().filter(|p| p.is_file())
+            .or_else(|| self.state.layered_wallpaper.as_deref()
+                .and_then(|path| Scene::load_for_project(&self.project_dir, path).ok())
+                .map(|scene| scene.preview))
+            .ok_or_else(|| "BgPicker: select a wallpaper first".to_string())
+    }
+
+    fn restore_layered(&mut self) -> Result<(), String> {
+        match self.default_layered_scene() {
+            Ok(scene) => self.cmd_apply_layered(scene, true),
+            Err(err) => {
+                if let Some(path) = self.state.current_wallpaper.clone().filter(|p| p.is_file()) {
+                    log::warn!("BgPicker: {err}; restoring static wallpaper");
+                    self.cmd_apply_static(&path, Some(self.state.mode), true, EngineKind::Full, BackdropOverride::Keep)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    fn cmd_apply_layered(&mut self, scene: Scene, instant: bool) -> Result<(), String> {
+        self.apply_layered_inner(scene, instant, true)
+    }
+
+    fn apply_layered_inner(
+        &mut self,
+        scene: Scene,
+        instant: bool,
+        mark_restored: bool,
+    ) -> Result<(), String> {
+        let preview = self
+            .renderer
+            .decode_image(&scene.preview, self.config.parallax.max_texture_size)?;
+        let instant = instant
+            || (self.state.engine == EngineKind::Layered
+                && self.state.layered_wallpaper.as_deref() == Some(scene.path.as_path()));
+        let transition = to_gfx_transition(resolve_transition(&self.raw_settings, instant));
+        let splash_dst = self.target_splash_pixel_size();
+        let splash_bin = self.paths.startup_splash_fg_bin_file();
+        let needs_splash = self.state.placeholder_cache
+            && (self.state.engine != EngineKind::Layered
+                || self.state.layered_wallpaper.as_deref() != Some(scene.path.as_path())
+                || !splash_matches_size(&splash_bin, splash_dst.0, splash_dst.1));
+        let cache_spec = needs_splash.then(|| scene.spec.clone());
+
+        self.renderer
+            .apply_layered(scene.spec, preview, transition)?;
+        self.video.stop();
+        atomic_write_text(
+            &self.paths.layered_wallpaper_file(),
+            &scene.path.to_string_lossy(),
+        )
+        .map_err(|e| e.to_string())?;
+        atomic_write_text(&self.paths.engine_file(), EngineKind::Layered.as_str())
+            .map_err(|e| e.to_string())?;
+        self.state.layered_wallpaper = Some(scene.path);
+        self.state.engine = EngineKind::Layered;
+        if mark_restored {
+            self.restored_once = true;
+        }
+        spawn_compat_blur_update(&self.paths, &scene.preview);
+        if self.state.placeholder_cache {
+            if let Some(spec) = cache_spec {
+                let splash_target = Some(SplashBinTarget {
+                    bin_path: splash_bin,
+                    dst_size: splash_dst,
+                    frame: None,
+                });
+                spawn_layered_placeholder_cache_update(
+                    &self.paths,
+                    spec,
+                    scene.preview,
+                    splash_target,
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn cmd_set_engine(&mut self, action: EngineAction) -> Result<(), String> {
         let target = match action {
             EngineAction::Full => EngineKind::Full,
             EngineAction::Simple => EngineKind::Simple,
             EngineAction::Video => EngineKind::Video,
+            EngineAction::Layered => EngineKind::Layered,
             EngineAction::Toggle => {
                 if self.state.engine == EngineKind::Full {
                     EngineKind::Simple
@@ -1232,14 +1412,10 @@ impl ActorRunner {
         };
 
         match target {
+            EngineKind::Layered => self.cmd_apply_layered(self.default_layered_scene()?, false),
             EngineKind::Video => self.cmd_apply_video(None, None, false, BackdropOverride::Auto),
             EngineKind::Simple => {
-                let wp = self
-                    .state
-                    .current_wallpaper
-                    .clone()
-                    .filter(|p| p.is_file())
-                    .ok_or_else(|| "BgPicker: select a wallpaper first".to_string())?;
+                let wp = self.static_wallpaper_for_switch()?;
                 self.cmd_apply_static(
                     &wp,
                     Some(WallpaperMode::Awww),
@@ -1249,19 +1425,20 @@ impl ActorRunner {
                 )
             }
             EngineKind::Full => {
-                let wp = self
-                    .state
-                    .current_wallpaper
-                    .clone()
-                    .filter(|p| p.is_file())
-                    .ok_or_else(|| "BgPicker: select a wallpaper first".to_string())?;
-                let instant = self.state.engine != EngineKind::Video;
-                let backdrop = if self.state.engine == EngineKind::Video {
+                let wp = self.static_wallpaper_for_switch()?;
+                let instant = !matches!(self.state.engine, EngineKind::Video | EngineKind::Layered);
+                let backdrop = if !instant {
                     BackdropOverride::Auto
                 } else {
                     BackdropOverride::Keep
                 };
-                self.cmd_apply_static(&wp, Some(self.state.mode), instant, EngineKind::Full, backdrop)
+                self.cmd_apply_static(
+                    &wp,
+                    Some(self.state.mode),
+                    instant,
+                    EngineKind::Full,
+                    backdrop,
+                )
             }
         }
     }
@@ -1422,6 +1599,45 @@ fn spawn_placeholder_cache_update(
                 if let Ok(decoded) = FrameInput::from_image_path(&path, 8192) {
                     write_splash_from_frame(&splash.bin_path, &decoded, splash.dst_size);
                 }
+            }
+        });
+}
+
+fn spawn_layered_placeholder_cache_update(
+    paths: &BgPickerPaths,
+    spec: LayeredSceneSpec,
+    preview: PathBuf,
+    splash_target: Option<SplashBinTarget>,
+) {
+    if cached_startup_placeholder_path(&preview, &paths.cache_dir, false).is_some()
+        && splash_target.is_none()
+    {
+        return;
+    }
+    let cache_dir = paths.cache_dir.clone();
+    let _ = thread::Builder::new()
+        .name("bgpicker-layered-ph-cache".into())
+        .spawn(move || {
+            let _ = prepare_startup_placeholder(&preview, &cache_dir, false);
+            let Some(splash) = splash_target else {
+                return;
+            };
+            let (w, h) = (splash.dst_size.0.max(1), splash.dst_size.1.max(1));
+            if let Ok(rgba) = render_composite_rgba(&spec, (w, h), 0.5) {
+                let _ = write_splash_bin_from_packed(
+                    &splash.bin_path,
+                    w,
+                    h,
+                    w * 4,
+                    &rgba,
+                    false,
+                    w,
+                    h,
+                );
+                return;
+            }
+            if let Ok(decoded) = FrameInput::from_image_path(&preview, 8192) {
+                write_splash_from_frame(&splash.bin_path, &decoded, splash.dst_size);
             }
         });
 }

@@ -1,6 +1,6 @@
 # BgPicker：壁纸选择、实时 GPU 模糊背景与视差引擎
 
-适用于 **niri**（Wayland）的壁纸工具。`rust` 分支将静态壁纸、动态视频壁纸、视差排版、换图过渡着色器、概览实时模糊、极速开机垫图独立守护进程（`bgpicker-splash`），以及按需拉起的纯 Rust 双页倾斜卡片选择器（`bgpicker-picker`）全面整合进同一套 Rust 工作区，面板关闭即退出释放（**0 MiB** 常驻内存/显存）；同时仍保留 `Quickshell` 旧版前端作为可选回退（`BGPICKER_USE_QS=1`），简洁模式则使用两个受管理的 `swaybg` 实例极简运行。
+适用于 **niri**（Wayland）的壁纸工具。`rust` 分支将静态壁纸、动态视频壁纸、视差排版、换图过渡着色器、概览实时模糊、极速开机垫图独立守护进程（`bgpicker-splash`），以及按需拉起的纯 Rust 三页倾斜卡片选择器（`bgpicker-picker`）全面整合进同一套 Rust 工作区，面板关闭即退出释放（**0 MiB** 常驻内存/显存）；同时仍保留 `Quickshell` 旧版前端作为可选回退（`BGPICKER_USE_QS=1`），简洁模式则使用两个受管理的 `swaybg` 实例极简运行。
 
 | 引擎 / 模式 | 清晰前景（`bgpicker:wallpaper`） | 概览模糊后景（`bgpicker:backdrop`） | 渲染后端 |
 | --- | --- | --- | --- |
@@ -12,7 +12,7 @@
 
 > 注：命令行与配置中保留 `awww` 作为静态“普通居中填充”模式的名称以保持兼容，实际绘制与过渡特效均由 `bgpicker-daemon` 内部 OpenGL ES 管线完成，不再依赖外部 `awww-daemon` 进程。
 
-## 视频壁纸与双页面选择器
+## 视频壁纸与选择器
 
 将 MP4、MKV、WebM 或 MOV 视频放在 `dynamic/`；将 JPG、JPEG、PNG、WEBP、GIF、BMP、JXL、AVIF、HEIF 或 EXR 图片放在 `wallpapers/`（个人媒体文件默认被 Git 忽略）。
 
@@ -49,7 +49,7 @@ bgpickerctl clear-cache [--deep] [--picker] [--disk] [--all]
 ```
 
 按 `Mod+N`（或 `./bgpicker.sh toggle`）按需拉起原生纯 Rust 选择器面板 `bgpicker-picker`：
-- **按需零常驻与自动对齐页面**：关闭或确认换图后进程自动退出，空闲占用 **0 MiB**；打开时自动检测当前引擎状态——正在播视频壁纸时直接定位到动态页，静态壁纸时定位到静态页。
+- **按需零常驻与自动对齐页面**：关闭或确认换图后进程自动退出，空闲占用 **0 MiB**；打开时定位到当前壁纸类型对应的静态、动态或分层页。
 - **丝滑交互与动画**：支持键盘、鼠标滚轮上下切页、鼠标左键左右拖动与惯性轻甩选图、悬停无跳变连续弹簧缩放、长按 1.5 秒高分辨率原图放大预览，以及面板与顶部 `Ctrl+F` 搜索框的可中断平滑打开/关闭过渡动画。
 - **缩略图与模式控制**：静态与动态页目录通过 `bgpickerctl catalog` 扫描生成，统一以 `1280×672` JPG 缩略图缓存至 `~/.cache/bgpicker/{image,video}-thumbnails/`；面板底部提供“普通／视差”倾斜开关与 7 种切换效果按钮，切换效果全局共用，普通／视差在静态与动态页各自独立保存。
 
@@ -117,7 +117,7 @@ cd ~/playground/bgpicker
 
 `deploy.sh` 会依次完成以下工作（全部操作幂等，可随时重复运行）：
 1. 检查编译与运行期依赖，缺少构建库时输出当前发行版对应的安装命令。
-2. 创建 `wallpapers/`、`dynamic/` 及 `${XDG_CONFIG_HOME:-~/.config}/bgpicker/`，并在不存在 `settings.json` 时从 `settings.example.json` 复制默认配置。
+2. 创建 `wallpapers/`、`dynamic/`、`layered/` 及 `${XDG_CONFIG_HOME:-~/.config}/bgpicker/`，并在不存在 `settings.json` 时从 `settings.example.json` 复制默认配置。
 3. 执行 `cargo build --release`，编译 `bgpicker-daemon`、`bgpickerctl`、`bgpicker-picker` 与 `bgpicker-splash`。
 4. 将上述 4 个可执行文件软链接到 `~/.local/bin`（可用 `--no-bin-link` 或 `--bin-dir` 自定义）。
 5. 自动备份 `~/.config/niri/config.kdl` 后写入受管理的开机自启动、`layer-rule` 概览模糊规则与默认快捷键（若无冲突），并自动调用 `niri validate` 校验语法（校验失败自动回滚）。
@@ -184,7 +184,7 @@ bgpickerctl status       # 检查 niri_connected: true、outputs 与当前引擎
 3. 删除 `~/.local/bin` 中指向本仓库的二进制软链接。
 4. 彻底删除 `${XDG_CONFIG_HOME:-~/.config}/bgpicker/`、`${XDG_STATE_HOME:-~/.local/state}/bgpicker/`、`${XDG_CACHE_HOME:-~/.cache}/bgpicker/`（含缩略图、模糊缓存、`startup-placeholder/`、`startup-splash-fg.bin` 与日志）、遗留的 `~/.cache/current_swaybg_img` 及运行期 IPC 套接字，并清理 `target/`、`native/build/` 等编译产物（可用 `--keep-target` 保留 `target/`）。
 
-为防误删个人壁纸，默认保留 `wallpapers/`、`dynamic/` 与仓库源码目录；若确定连同个人媒体或整个目录一并抹除，可显式追加：
+为防误删个人壁纸，默认保留 `wallpapers/`、`dynamic/`、`layered/` 与仓库源码目录；若确定连同个人媒体或整个目录一并抹除，可显式追加：
 
 ```bash
 ./uninstall.sh -y --purge-media   # 同时清空 wallpapers/ 与 dynamic/ 中的个人媒体
@@ -193,10 +193,49 @@ bgpickerctl status       # 检查 niri_connected: true、outputs 与当前引擎
 
 ## 使用
 
+### 分层视差
+
+用原有快捷键或 `./bgpicker.sh toggle` 打开选择器，滚轮可在静态图片、动态视频和分层壁纸之间翻页，确认卡片即可应用对应类型。也可用命令行启用已有分层素材。
+
+```bash
+./bgpicker.sh engine layered ./layered/spring-collage
+./bgpicker.sh engine layered     # 恢复上次选择，首次使用时选择第一个有效场景
+./bgpicker.sh engine full        # 返回原本的普通壁纸
+```
+
+自动发现只扫描项目的 `layered/`。每套场景放在一个子目录，例如 `layered/spring-collage/`。打开选择器时会重新扫描，无需注册。有效场景包含 2–8 张尺寸一致的编号图层，按 `01-背景.png`、`02-人物.png`、`03-前景.png` 从后到前排列，最底层完全不透明。隐藏目录和未通过校验的场景不会显示。当前目录可用 `bgpickerctl layered-catalog` 查看。
+
+每套场景可保留一张 `preview-composite.jpg`，供选择器封面和概览模糊使用。用可选的 `scene.json` 设置布局和移动幅度，例如 `{"fit":"extend","travel":[0,0.00625,0.0132]}`。选择器底部设置的换图动效适用于三类壁纸之间的切换。
+
+启动时若上次处于分层模式，守护进程会恢复上次场景。若场景已移除，会尝试按目录名选择第一套通过校验的场景。没有可用场景时会尝试恢复上次的普通壁纸。旧的项目根目录 `layered-<场景名>` 保存路径可迁移到新的 `layered/<场景名>/`。
+
+#### 独立预览进程
+
+在 niri 终端中运行。进程在前台绘制壁纸，跟随每块屏幕的活动窗口列。按 `Ctrl+C` 退出，显示原先的桌面壁纸。该入口独立于选择器和守护进程，不写入壁纸设置。
+
+```bash
+./bgpicker.sh layered ./layered/marisa
+./bgpicker.sh layered --fit extend --travel 0,0.00625,0.0132 ./layered/spring-collage
+```
+
+素材目录用 `01-背景.png`、`02-人物.png`、`03-前景.png` 等连续编号表示从后到前的顺序，也可以在命令行按顺序传入文件。支持 2 到 8 层，要求画布尺寸一致、最底层完全不透明。上层 PNG 的透明通道用于合成。
+
+- `--travel` 为每层指定从画面居中到任一端点的最大偏移，占缩放后素材宽度的比例。正值随焦点向右移而向左滑动，负值反向。默认背景固定，最近层的幅度为 1.8%。
+- `--fit cover` 默认铺满屏幕并预留横移空间。`--fit extend` 保留完整构图，由底图边缘像素填满空白，适合纸底拼贴。
+- `--output NAME` 只在指定屏幕显示。`--columns` 和 `--duration` 分别调整列数跨度和平移时长。`--progress 0.5` 固定在中间，`0` 和 `1` 是两端。
+
+也可以用同一个 GPU 渲染器输出静态 PNG 来检查构图，无需连接 Wayland。
+
+```bash
+./bgpicker.sh layered --fit extend --progress 1 --render /tmp/spring-preview.png --size 1920x1080 ./layered/spring-collage
+```
+
+此实验入口暂时没有独立的概览模糊层。完整参数见 `./bgpicker.sh layered --help`。
+
 | 操作 | 入口 |
 | --- | --- |
 | 显示／关闭选择器 | `./bgpicker.sh toggle`（或 `bgpickerctl picker toggle`） |
-| 静态／动态页切换 | 鼠标滚轮上／下，或 `PageUp` / `PageDown` |
+| 静态／动态／分层页切换 | 鼠标滚轮上／下，或 `PageUp` / `PageDown` |
 | 浏览 | `←` / `→`、`H` / `L`，或鼠标左键左右拖动 / 惯性轻甩 |
 | 应用／关闭 | `Enter` / 点击卡片；`Escape` / 点击空白遮罩 |
 | 搜索文件名 | `Ctrl+F`（支持平滑弹入与打断收起） |
@@ -302,8 +341,10 @@ cp -n settings.example.json "${XDG_CONFIG_HOME:-$HOME/.config}/bgpicker/settings
 | 路径 | 内容 |
 | --- | --- |
 | `wallpapers/`、`dynamic/` | 本地静态图片与动态视频原文件 |
+| `layered/<场景名>/` | 已处理的分层场景和封面 |
 | `${XDG_STATE_HOME:-~/.local/state}/bgpicker/current_wallpaper` | 上次成功应用的静态原图路径 |
-| `${XDG_STATE_HOME:-~/.local/state}/bgpicker/engine` | `full`／`simple`／`video`（默认 `full`） |
+| `${XDG_STATE_HOME:-~/.local/state}/bgpicker/engine` | `full`／`simple`／`video`／`layered`（默认 `full`） |
+| `${XDG_STATE_HOME:-~/.local/state}/bgpicker/layered-wallpaper` | 上次成功应用的分层场景目录 |
 | `${XDG_STATE_HOME:-~/.local/state}/bgpicker/mode` | 完整模式静态偏好：`awww`／`parallax` |
 | `${XDG_STATE_HOME:-~/.local/state}/bgpicker/backdrop_parallax` | 模糊背景视差开关：`on`／`off` |
 | `${XDG_STATE_HOME:-~/.local/state}/bgpicker/video-wallpaper`、`video-mode` | 上次视频路径及 `normal`／`parallax` 模式 |

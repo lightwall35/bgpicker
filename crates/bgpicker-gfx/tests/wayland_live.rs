@@ -303,3 +303,111 @@ fn startup_splash_waits_for_real_presented_frame_before_retiring() {
     renderer.step(Some(Duration::from_millis(20))).unwrap();
     let _ = std::fs::remove_file(&tmp_path);
 }
+
+#[test]
+fn layered_backdrop_syncs_parallax_with_overview_and_crossfades() {
+    use bgpicker_gfx::layered::{LayeredFit, LayeredImage, LayeredSceneSpec};
+    use std::sync::mpsc;
+
+    let Some(mut renderer) = connect_and_configure() else {
+        return;
+    };
+    let handle = renderer.handle();
+
+    let dir = std::env::temp_dir().join(format!("bgpicker-gfx-layered-live-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let mut img_a = image::RgbaImage::new(32, 16);
+    for px in img_a.pixels_mut() {
+        *px = image::Rgba([25, 60, 140, 255]);
+    }
+    let mut img_b = image::RgbaImage::new(32, 16);
+    for (x, _, px) in img_b.enumerate_pixels_mut() {
+        *px = if (12..20).contains(&x) {
+            image::Rgba([220, 80, 60, 255])
+        } else {
+            image::Rgba([0, 0, 0, 0])
+        };
+    }
+    let p1 = dir.join("01-back.png");
+    let p2 = dir.join("02-front.png");
+    let preview = dir.join("preview.png");
+    img_a.save(&p1).unwrap();
+    img_b.save(&p2).unwrap();
+    img_a.save(&preview).unwrap();
+
+    let spec = LayeredSceneSpec {
+        images: vec![
+            LayeredImage { path: p1, travel: 0.0 },
+            LayeredImage { path: p2, travel: 0.05 },
+        ],
+        fit: LayeredFit::Cover,
+    };
+    let backdrop = make_solid_frame("test://layered-preview", [25, 60, 140, 255]);
+
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    handle
+        .send(RenderCommand::ApplyLayered {
+            spec,
+            backdrop,
+            transition: TransitionSpec::instant(),
+            reply: reply_tx,
+        })
+        .unwrap();
+    handle
+        .send(RenderCommand::SetMode {
+            parallax: true,
+            duration_ms: Some(0),
+            targets: LayerTargets::BackdropOnly,
+        })
+        .unwrap();
+    handle.send(RenderCommand::SetOverviewOpen(false)).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        renderer.step(Some(Duration::from_millis(15))).unwrap();
+        if let Ok(res) = reply_rx.try_recv() {
+            res.expect("ApplyLayered succeeded");
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let (pres_tx, pres_rx) = mpsc::sync_channel(1);
+    handle.send(RenderCommand::WaitPresented { reply: pres_tx }).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        renderer.step(Some(Duration::from_millis(15))).unwrap();
+        if pres_rx.try_recv().is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let snaps = handle.snapshots();
+    assert!(!snaps.is_empty());
+    assert!(snaps.iter().all(|o| o.wallpaper.presented));
+    assert!(snaps.iter().all(|o| o.backdrop.as_ref().is_some_and(|b| b.presented)));
+
+    // Updating progress while overview is closed updates smoothly once overview opens.
+    handle
+        .send(RenderCommand::SetProgress {
+            output: None,
+            progress: 0.9,
+            duration_ms: Some(0),
+        })
+        .unwrap();
+    renderer.step(Some(Duration::from_millis(20))).unwrap();
+    handle.send(RenderCommand::SetOverviewOpen(true)).unwrap();
+    renderer.step(Some(Duration::from_millis(20))).unwrap();
+
+    let snaps_after = handle.snapshots();
+    for out in &snaps_after {
+        assert!((out.wallpaper.animated_progress - 0.9).abs() < 1e-3);
+        let b = out.backdrop.as_ref().unwrap();
+        assert!((b.animated_progress - 0.9).abs() < 1e-3);
+    }
+
+    handle.send(RenderCommand::Shutdown).unwrap();
+    renderer.step(Some(Duration::from_millis(20))).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

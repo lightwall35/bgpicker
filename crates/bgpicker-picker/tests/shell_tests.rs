@@ -426,11 +426,11 @@ fn wayland_scroll_sign_and_key_mapping_match_picker_ui() {
     };
     assert_eq!(
         map_key_event_to_input(&pgdn, Modifiers::default(), false),
-        Some(PickerInput::ShowPage(Page::Video))
+        Some(PickerInput::StepPage { forward: true })
     );
     assert_eq!(
         map_key_event_to_input(&pgup, Modifiers::default(), false),
-        Some(PickerInput::ShowPage(Page::Static))
+        Some(PickerInput::StepPage { forward: false })
     );
 
     // Pointer button mapping (evdev BTN_* -> MouseButton)
@@ -449,6 +449,7 @@ fn resolve_mode_toggle_job_dispatches_video_vs_static_correctly() {
         transition_type: TransitionType::Fade,
         current_wallpaper: "/wallpapers/img.jpg".into(),
         current_video: "/dynamic/vid.mp4".into(),
+        current_layered: String::new(),
         busy: false,
         error: String::new(),
     };

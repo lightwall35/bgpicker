@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use bgpicker_core::{
     is_placeholder_pid_alive, is_splash_lock_held, list_videos_sorted, prepare_startup_placeholder,
-    record_placeholder_pid, resolve_startup_placeholders, retire_startup_placeholders,
-    write_splash_bin_from_packed,
+    record_placeholder_pid, resolve_layered_preview_image, resolve_startup_placeholders,
+    retire_startup_placeholders, write_splash_bin_from_packed,
 };
 use bgpicker_core::config::TransitionType;
 use bgpicker_core::paths::{atomic_write_text, BgPickerPaths, EngineKind, PersistedState};
@@ -87,6 +87,8 @@ pub enum CtlCommand {
         mode: Option<bgpicker_core::paths::WallpaperMode>,
         backdrop: BackdropOverride,
     },
+    ApplyLayered(PathBuf),
+    LayeredCatalog,
     Restore,
     Mode {
         action: Option<ModeAction>,
@@ -208,6 +210,14 @@ where
             CtlCommand::Status { json, no_start }
         }
         "apply-static" => parse_apply_static(rest)?,
+        "apply-layered" => match rest {
+            [path] => CtlCommand::ApplyLayered(PathBuf::from(path)),
+            _ => return Err("usage: bgpickerctl apply-layered <scene-directory>".into()),
+        },
+        "layered-catalog" => {
+            ensure_no_extra(sub, rest)?;
+            CtlCommand::LayeredCatalog
+        },
         "restore" => {
             ensure_no_extra(sub, rest)?;
             CtlCommand::Restore
@@ -234,12 +244,13 @@ where
                 "video" => CtlCommand::Engine {
                     action: Some(EngineAction::Video),
                 },
+                "layered" => CtlCommand::Engine { action: Some(EngineAction::Layered) },
                 "toggle" => CtlCommand::Engine {
                     action: Some(EngineAction::Toggle),
                 },
-                other => return Err(format!("invalid engine '{other}' (expected status|full|simple|video|toggle)")),
+                other => return Err(format!("invalid engine '{other}' (expected status|full|simple|video|layered|toggle)")),
             },
-            _ => return Err("usage: bgpickerctl engine [status|full|simple|video|toggle]".into()),
+            _ => return Err("usage: bgpickerctl engine [status|full|simple|video|layered|toggle]".into()),
         },
         "transition" => match rest {
             [] => CtlCommand::Transition {
@@ -653,6 +664,8 @@ Usage: bgpickerctl [--socket PATH] [--project-dir DIR] <command>
 Commands:
   start | startup | stop
   status [--json] [--no-start]
+  apply-layered <scene-directory>
+  layered-catalog
   apply-static <path> [--mode awww|parallax] [--keep-backdrop | --backdrop <on|off|keep>]
   restore
   mode [awww|parallax|toggle] [--keep-backdrop | --backdrop <on|off|keep>]
@@ -661,7 +674,7 @@ Commands:
   placeholder-cache [on|off|toggle]
   apply-video [normal|parallax|toggle] [path] [--keep-backdrop | --backdrop <on|off|keep>]
   video [status|normal|parallax [path]|next] [--keep-backdrop | --backdrop <on|off|keep>]
-  engine [status|full|simple|video|toggle]
+  engine [status|full|simple|video|layered|toggle]
   transition [fade|wipe|wave|grow|outer|random|none]
   reload-settings
   catalog [--images <dir>] [--videos <dir>]
@@ -805,6 +818,28 @@ pub fn execute(global: CtlGlobalOpts, cmd: CtlCommand) -> Result<Option<String>,
             } else {
                 Ok(Some(format_human_status(&status)))
             }
+        }
+        CtlCommand::ApplyLayered(path) => {
+            let current = current_engine_state(&client, &paths)?;
+            let path = absolutize(&path)?;
+            // Validate before launching or handing off a live wallpaper engine.
+            let path = crate::layered::Scene::load_for_project(&project_dir, &path)?.path;
+            ensure_daemon_live(&client, &paths, &project_dir, true)?;
+            call_checked(&client, &Request::ApplyLayered { path, only_if_active: false })?;
+            if current != EngineKind::Layered {
+                stop_quickshell_best_effort(&project_dir);
+            }
+            retire_simple_layers_best_effort(current == EngineKind::Simple, &paths, &project_dir);
+            Ok(None)
+        }
+        CtlCommand::LayeredCatalog => {
+            ensure_daemon_live(&client, &paths, &project_dir, false)?;
+            let long_client = client.with_timeout(Duration::from_secs(120));
+            let resp = call_checked(&long_client, &Request::LayeredCatalog)?;
+            let Some(ResponseData::Catalog(bundle)) = resp.data else {
+                return Err("unexpected response payload for layered-catalog".into());
+            };
+            Ok(Some(serde_json::to_string(&bundle).map_err(|e| e.to_string())?))
         }
         CtlCommand::ApplyStatic {
             path,
@@ -1017,6 +1052,7 @@ pub fn execute(global: CtlGlobalOpts, cmd: CtlCommand) -> Result<Option<String>,
                     EngineAction::Full => EngineKind::Full,
                     EngineAction::Simple => EngineKind::Simple,
                     EngineAction::Video => EngineKind::Video,
+                    EngineAction::Layered => EngineKind::Layered,
                     EngineAction::Toggle => {
                         if current == EngineKind::Simple {
                             EngineKind::Full
@@ -1027,7 +1063,7 @@ pub fn execute(global: CtlGlobalOpts, cmd: CtlCommand) -> Result<Option<String>,
                 };
 
                 if target == EngineKind::Simple {
-                    let wp = resolve_current_wallpaper(&client, &paths)?;
+                    let wp = resolve_current_wallpaper(&client, &paths, &project_dir)?;
                     close_picker_best_effort(&paths);
                     stop_quickshell_best_effort(&project_dir);
                     run_simple_wallpaper(&project_dir, &wp)?;
@@ -1039,10 +1075,14 @@ pub fn execute(global: CtlGlobalOpts, cmd: CtlCommand) -> Result<Option<String>,
                     let daemon_action = match target {
                         EngineKind::Full => EngineAction::Full,
                         EngineKind::Video => EngineAction::Video,
+                        EngineKind::Layered => EngineAction::Layered,
                         EngineKind::Simple => unreachable!(),
                     };
                     ensure_daemon_live(&client, &paths, &project_dir, true)?;
                     call_checked(&client, &Request::SetEngine { engine: daemon_action })?;
+                    if target == EngineKind::Layered {
+                        stop_quickshell_best_effort(&project_dir);
+                    }
                     retire_simple_layers_best_effort(
                         current == EngineKind::Simple,
                         &paths,
@@ -1102,7 +1142,9 @@ pub fn execute(global: CtlGlobalOpts, cmd: CtlCommand) -> Result<Option<String>,
             Ok(Some(json))
         }
         CtlCommand::Picker { action } => {
-            if use_quickshell_picker() {
+            if use_quickshell_picker()
+                && current_engine_state(&client, &paths)? != EngineKind::Layered
+            {
                 if !matches!(action, PickerAction::Close) {
                     ensure_daemon_live(&client, &paths, &project_dir, false)?;
                 }
@@ -1199,11 +1241,13 @@ fn format_human_status(st: &DaemonStatus) -> String {
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "-".into());
     let focused_output = st.focused_output.as_deref().unwrap_or("-");
+    let layered = st.current_layered.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "-".into());
     format!(
-        "engine: {}\nmode: {}\nwallpaper: {}\nvideo_mode: {}\nvideo: {}\nbackdrop_parallax: {}\nstartup_placeholder: {}\nplaceholder_cache: {}\ntransition: {}\nniri_connected: {}\noverview_open: {}\nfocused_output: {}\nbusy: {}\noutputs: {}",
+        "engine: {}\nmode: {}\nwallpaper: {}\nlayered: {}\nvideo_mode: {}\nvideo: {}\nbackdrop_parallax: {}\nstartup_placeholder: {}\nplaceholder_cache: {}\ntransition: {}\nniri_connected: {}\noverview_open: {}\nfocused_output: {}\nbusy: {}\noutputs: {}",
         st.engine.as_str(),
         st.mode.as_str(),
         wp,
+        layered,
         st.video_mode.as_str(),
         vid,
         if st.backdrop_parallax { "on" } else { "off" },
@@ -1437,7 +1481,11 @@ fn current_engine_state(client: &IpcClient, paths: &BgPickerPaths) -> Result<Eng
     }
 }
 
-fn resolve_current_wallpaper(client: &IpcClient, paths: &BgPickerPaths) -> Result<PathBuf, String> {
+fn resolve_current_wallpaper(
+    client: &IpcClient,
+    paths: &BgPickerPaths,
+    project_dir: &Path,
+) -> Result<PathBuf, String> {
     let candidate = if is_daemon_live(client) {
         fetch_status(client)?
             .current_wallpaper
@@ -1447,6 +1495,9 @@ fn resolve_current_wallpaper(client: &IpcClient, paths: &BgPickerPaths) -> Resul
     };
     let wp = candidate
         .filter(|p| p.is_file())
+        .or_else(|| PersistedState::load(paths).layered_wallpaper
+            .as_deref().and_then(|p| crate::layered::Scene::load_for_project(project_dir, p).ok())
+            .map(|s| s.preview))
         .ok_or_else(|| "BgPicker: select a wallpaper first".to_string())?;
     fs::canonicalize(&wp)
         .map_err(|e| format!("BgPicker: failed to resolve {}: {e}", wp.display()))
@@ -1574,8 +1625,18 @@ fn warm_placeholder_caches_best_effort(
         fg_video_jpg = prepare_startup_placeholder(&vid, &paths.cache_dir, true).ok();
     }
 
+    let mut fg_layered_jpg = None;
+    if persisted.engine == EngineKind::Layered {
+        if let Some(preview) = resolve_layered_preview_image(project_dir, persisted) {
+            fg_layered_jpg = prepare_startup_placeholder(&preview, &paths.cache_dir, false)
+                .ok()
+                .or(Some(preview));
+        }
+    }
+
     let splash_src = match persisted.engine {
         EngineKind::Video => fg_video_jpg.as_deref().or(fg_static_jpg.as_deref()),
+        EngineKind::Layered => fg_layered_jpg.as_deref().or(fg_static_jpg.as_deref()),
         EngineKind::Full | EngineKind::Simple => {
             persisted.current_wallpaper.as_deref().filter(|p| p.is_file())
         }

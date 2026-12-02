@@ -3,6 +3,7 @@
 //! Wayland `wl_shm` boot placeholder renderer).
 
 use std::fmt::Display;
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -262,6 +263,116 @@ pub fn read_splash_header(file: &mut File) -> io::Result<(u32, u32)> {
     Ok((width, height))
 }
 
+fn layered_scene_layer01(dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut numbers = BTreeSet::new();
+    let mut first_layer = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_img = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif"
+                )
+            });
+        if !is_img {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some((prefix, _)) = name.split_once('-') else {
+            continue;
+        };
+        if prefix.len() == 2 && prefix.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(num) = prefix.parse::<u8>() {
+                if num > 0 {
+                    numbers.insert(num);
+                    if num == 1 {
+                        first_layer = Some(path);
+                    }
+                }
+            }
+        }
+    }
+    if !(2..=8).contains(&numbers.len()) {
+        return None;
+    }
+    for (idx, num) in numbers.iter().enumerate() {
+        if usize::from(*num) != idx + 1 {
+            return None;
+        }
+    }
+    first_layer
+}
+
+fn resolve_layered_scene_dir(project_dir: &Path, persisted: &PersistedState) -> Option<PathBuf> {
+    if let Some(ref saved) = persisted.layered_wallpaper {
+        let candidate = if saved.is_dir() {
+            Some(saved.clone())
+        } else {
+            saved
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix("layered-"))
+                .filter(|n| !n.is_empty())
+                .and_then(|name| {
+                    let root = project_dir.canonicalize().ok()?;
+                    let parent = saved.parent()?.canonicalize().ok()?;
+                    (root == parent).then(|| root.join("layered").join(name))
+                })
+                .filter(|p| p.is_dir())
+        };
+        if let Some(dir) = candidate {
+            if layered_scene_layer01(&dir).is_some() {
+                return fs::canonicalize(&dir).ok().or(Some(dir));
+            }
+        }
+    }
+
+    let mut dirs = BTreeSet::new();
+    if let Ok(entries) = fs::read_dir(project_dir.join("layered")) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                if let Ok(canon) = fs::canonicalize(&path) {
+                    dirs.insert(canon);
+                }
+            }
+        }
+    }
+    dirs.into_iter().find(|d| layered_scene_layer01(d).is_some())
+}
+
+/// Resolves the representative preview image (composite or layer 01) for the active layered scene.
+pub fn resolve_layered_preview_image(
+    project_dir: &Path,
+    persisted: &PersistedState,
+) -> Option<PathBuf> {
+    let dir = resolve_layered_scene_dir(project_dir, persisted)?;
+    for name in [
+        "preview-composite.jpg",
+        "preview-composite.png",
+        "00-original.jpg",
+        "00-original.png",
+    ] {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    layered_scene_layer01(&dir)
+}
+
 /// Resolves the foreground and overview backdrop placeholder images from persisted state.
 pub fn resolve_startup_placeholders(
     paths: &BgPickerPaths,
@@ -301,6 +412,14 @@ pub fn resolve_startup_placeholders(
                 })
                 .or(static_wp)
         }
+        EngineKind::Layered => resolve_layered_preview_image(project_dir, persisted).map(|preview| {
+            if persisted.placeholder_cache {
+                cached_startup_placeholder_path(&preview, &paths.cache_dir, false)
+                    .unwrap_or(preview)
+            } else {
+                preview
+            }
+        }),
         EngineKind::Simple => None,
     };
 

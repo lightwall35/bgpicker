@@ -79,6 +79,7 @@ const THUMB_POLL_INTERVAL: Duration = Duration::from_millis(16);
 const STARTUP_STATUS_TIMEOUT: Duration = Duration::from_millis(800);
 const DAEMON_MUTATION_TIMEOUT: Duration = Duration::from_secs(30);
 const DAEMON_CATALOG_TIMEOUT: Duration = Duration::from_secs(120);
+const DAEMON_STATUS_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Errors returned by the Wayland overlay runtime.
 #[derive(Debug, Error)]
@@ -170,9 +171,7 @@ pub fn map_pointer_button(button: u32) -> Option<MouseButton> {
 /// Converts a Wayland `wl_pointer` [`AxisScroll`] into Qt's `angleDelta` sign convention
 /// expected by [`PickerInput::PointerWheel`].
 ///
-/// In Wayland, positive vertical scroll means scrolling down; in Qt/`Carousel.qml`,
-/// negative `dy` scrolls down toward [`Page::Video`] and positive `dy` scrolls up toward
-/// [`Page::Static`].
+/// Positive vertical scroll in Wayland becomes a negative delta to advance a page.
 pub fn wayland_axis_to_qt_delta(axis: &AxisScroll) -> f32 {
     if axis.value120 != 0 {
         -(axis.value120 as f32)
@@ -227,10 +226,10 @@ pub fn map_key_event_to_input(
     if !search_visible {
         match sym {
             Keysym::Page_Up | Keysym::KP_Page_Up => {
-                return Some(PickerInput::ShowPage(Page::Static));
+                return Some(PickerInput::StepPage { forward: false });
             }
             Keysym::Page_Down | Keysym::KP_Page_Down => {
-                return Some(PickerInput::ShowPage(Page::Video));
+                return Some(PickerInput::StepPage { forward: true });
             }
             _ => {}
         }
@@ -273,6 +272,7 @@ pub enum DaemonMutationJob {
         path: PathBuf,
         mode: Option<WallpaperMode>,
     },
+    ApplyLayered(PathBuf),
     ApplyVideo {
         mode: VideoModeAction,
         path: PathBuf,
@@ -339,9 +339,13 @@ pub fn resolve_mode_toggle_job(
 
 #[derive(Debug)]
 enum DaemonEvent {
-    CatalogLoaded(Result<CatalogBundle, String>),
+    CatalogLoaded {
+        layered: bool,
+        result: Result<CatalogBundle, String>,
+    },
+    StatusRefreshed(Box<DaemonStateSnapshot>),
     MutationFinished {
-        status: Option<DaemonStatus>,
+        status: Option<Box<DaemonStatus>>,
         error: Option<String>,
     },
 }
@@ -352,7 +356,7 @@ struct DaemonBridge {
     event_tx: CalloopSender<DaemonEvent>,
     mutation_tx: Option<std_mpsc::Sender<DaemonMutationJob>>,
     mutation_worker: Option<JoinHandle<()>>,
-    catalog_in_flight: bool,
+    catalog_in_flight: [bool; 2],
     pending_mutations: usize,
 }
 
@@ -370,13 +374,37 @@ impl DaemonBridge {
         let mutation_worker = thread::Builder::new()
             .name("bgpicker-picker-ipc".into())
             .spawn(move || {
-                while let Ok(job) = mutation_rx.recv() {
+                let mut last_snapshot = None;
+                loop {
+                    let job = match mutation_rx.recv_timeout(DAEMON_STATUS_INTERVAL) {
+                        Ok(job) => job,
+                        Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                            if let Some(status) = fetch_daemon_status_quick(&worker_client) {
+                                let snapshot = status_to_snapshot(&status, false);
+                                if last_snapshot.as_ref() != Some(&snapshot) {
+                                    last_snapshot = Some(snapshot.clone());
+                                    if worker_tx.send(DaemonEvent::StatusRefreshed(Box::new(snapshot))).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    };
+                    // The next status poll must be able to clear a transient
+                    // error or busy state even if the daemon returns to its prior state.
+                    last_snapshot = None;
                     let req = match job {
                         DaemonMutationJob::ApplyStatic { path, mode } => Request::ApplyStatic {
                             path,
                             mode,
                             instant: false,
                             backdrop: BackdropOverride::Auto,
+                        },
+                        DaemonMutationJob::ApplyLayered(path) => Request::ApplyLayered {
+                            path,
+                            only_if_active: false,
                         },
                         DaemonMutationJob::ApplyVideo { mode, path } => Request::ApplyVideo {
                             mode: Some(mode),
@@ -408,7 +436,7 @@ impl DaemonBridge {
                     };
 
                     if worker_tx
-                        .send(DaemonEvent::MutationFinished { status, error })
+                        .send(DaemonEvent::MutationFinished { status: status.map(Box::new), error })
                         .is_err()
                     {
                         // Event loop already closed (e.g. Apply + Exit); keep draining remaining
@@ -424,28 +452,38 @@ impl DaemonBridge {
             event_tx,
             mutation_tx: Some(mutation_tx),
             mutation_worker,
-            catalog_in_flight: false,
+            catalog_in_flight: [false; 2],
             pending_mutations: 0,
         }
     }
 
-    fn request_catalog(&mut self) {
-        if self.catalog_in_flight {
+    fn request_catalogs(&mut self) {
+        self.request_catalog(false);
+        self.request_catalog(true);
+    }
+
+    fn request_catalog(&mut self, layered: bool) {
+        let in_flight = &mut self.catalog_in_flight[usize::from(layered)];
+        if *in_flight {
             return;
         }
-        self.catalog_in_flight = true;
         let client = self.client.clone().with_timeout(DAEMON_CATALOG_TIMEOUT);
         let image_dir = self.project_dir.join("wallpapers");
         let video_dir = self.project_dir.join("dynamic");
         let tx = self.event_tx.clone();
 
-        let _ = thread::Builder::new()
+        *in_flight = thread::Builder::new()
             .name("bgpicker-picker-catalog".into())
             .spawn(move || {
-                let res = match client.call(&Request::Catalog {
-                    image_dir: Some(image_dir),
-                    video_dir: Some(video_dir),
-                }) {
+                let request = if layered {
+                    Request::LayeredCatalog
+                } else {
+                    Request::Catalog {
+                        image_dir: Some(image_dir),
+                        video_dir: Some(video_dir),
+                    }
+                };
+                let res = match client.call(&request) {
                     Ok(resp) if resp.ok => match resp.data {
                         Some(ResponseData::Catalog(bundle)) => Ok(bundle),
                         _ => Err("媒体目录返回格式异常。".into()),
@@ -453,8 +491,12 @@ impl DaemonBridge {
                     Ok(resp) => Err(resp.error.unwrap_or_else(|| "媒体目录读取失败。".into())),
                     Err(err) => Err(format!("媒体目录读取失败: {err}")),
                 };
-                let _ = tx.send(DaemonEvent::CatalogLoaded(res));
-            });
+                let _ = tx.send(DaemonEvent::CatalogLoaded {
+                    layered,
+                    result: res,
+                });
+            })
+            .is_ok();
     }
 
     fn enqueue_mutation(&mut self, job: DaemonMutationJob) {
@@ -497,6 +539,11 @@ fn status_to_snapshot(st: &DaemonStatus, local_busy: bool) -> DaemonStateSnapsho
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
+        current_layered: st
+            .current_layered
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
         current_video: st
             .current_video
             .as_ref()
@@ -517,6 +564,10 @@ fn fallback_snapshot_from_disk(paths: &BgPickerPaths) -> DaemonStateSnapshot {
         transition_type: cfg.transition.transition_type,
         current_wallpaper: persisted
             .current_wallpaper
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        current_layered: persisted
+            .layered_wallpaper
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
         current_video: persisted
@@ -770,7 +821,7 @@ impl PickerWaylandApp {
         for action in actions {
             match action {
                 PickerActionOut::RequestCatalog => {
-                    self.daemon.request_catalog();
+                    self.daemon.request_catalogs();
                 }
                 PickerActionOut::ApplyStatic(path) => {
                     info!("bgpicker-picker: applying static wallpaper {path}");
@@ -778,6 +829,9 @@ impl PickerWaylandApp {
                         path: PathBuf::from(path),
                         mode: None,
                     });
+                }
+                PickerActionOut::ApplyLayered(path) => {
+                    self.daemon.enqueue_mutation(DaemonMutationJob::ApplyLayered(PathBuf::from(path)));
                 }
                 PickerActionOut::ApplyVideo(mode, path) => {
                     info!("bgpicker-picker: applying video wallpaper ({}) {path}", mode.as_str());
@@ -846,28 +900,31 @@ impl PickerWaylandApp {
             return;
         }
         match event {
-            DaemonEvent::CatalogLoaded(Ok(bundle)) => {
-                self.daemon.catalog_in_flight = false;
-                if !self.daemon_snapshot.error.is_empty() {
-                    self.daemon_snapshot.error.clear();
-                    let _ = self
-                        .ui
-                        .handle_input(PickerInput::SetDaemonState(self.daemon_snapshot.clone()));
+            DaemonEvent::StatusRefreshed(snapshot) => {
+                let mut snapshot = *snapshot;
+                snapshot.busy |= self.daemon.pending_mutations > 0;
+                if self.daemon_snapshot != snapshot {
+                    self.daemon_snapshot = snapshot;
+                    let actions = self.ui.handle_input(PickerInput::SetDaemonState(self.daemon_snapshot.clone()));
+                    self.dispatch_ui_actions(actions);
+                    self.force_redraw = true;
                 }
-                let actions = self.ui.handle_input(PickerInput::SetCatalog {
-                    images: bundle.images,
-                    videos: bundle.videos,
-                });
-                self.dispatch_ui_actions(actions);
-                self.force_redraw = true;
             }
-            DaemonEvent::CatalogLoaded(Err(err)) => {
-                self.daemon.catalog_in_flight = false;
-                warn!("bgpicker-picker: catalog load error: {err}");
-                self.daemon_snapshot.error = err;
-                let _ = self
-                    .ui
-                    .handle_input(PickerInput::SetDaemonState(self.daemon_snapshot.clone()));
+            DaemonEvent::CatalogLoaded { layered, result } => {
+                self.daemon.catalog_in_flight[usize::from(layered)] = false;
+                let input = match result {
+                    Ok(bundle) if layered => PickerInput::SetLayeredCatalog(bundle.images),
+                    Ok(bundle) => PickerInput::SetCatalog {
+                        images: bundle.images,
+                        videos: bundle.videos,
+                    },
+                    Err(message) => {
+                        warn!("bgpicker-picker: catalog load error: {message}");
+                        PickerInput::CatalogError { layered, message }
+                    }
+                };
+                let actions = self.ui.handle_input(input);
+                self.dispatch_ui_actions(actions);
                 self.force_redraw = true;
             }
             DaemonEvent::MutationFinished { status, error } => {
@@ -882,9 +939,10 @@ impl PickerWaylandApp {
                     warn!("bgpicker-picker: daemon action error: {err}");
                     self.daemon_snapshot.error = err;
                 }
-                let _ = self
+                let actions = self
                     .ui
                     .handle_input(PickerInput::SetDaemonState(self.daemon_snapshot.clone()));
+                self.dispatch_ui_actions(actions);
                 self.force_redraw = true;
             }
         }
@@ -1805,7 +1863,7 @@ pub fn run_overlay(
     app.dispatch_ui_actions(start_actions);
     // Always fetch catalog asynchronously on startup even if StartOpen wasn't emitted.
     if !app.exiting {
-        app.daemon.request_catalog();
+        app.daemon.request_catalogs();
     }
     app.rearm_pacing_timer();
 

@@ -529,8 +529,31 @@ impl PickerRenderer {
         }
 
         // 3. Empty-folder state message
-        if panel_active && overlay_alpha > 0.002 && ui.active_unfiltered_count() == 0 {
-            self.queue_empty_folder_text(ui, text, (vw, vh), dpr, ctrl_y, overlay_alpha);
+        if panel_active && overlay_alpha > 0.002 {
+            if let Some(page) = ui.outgoing_empty_page()
+                && page_geom.outgoing_opacity > 0.001
+            {
+                self.queue_empty_folder_text(
+                    page,
+                    ui,
+                    text,
+                    (vw, vh),
+                    dpr,
+                    ctrl_y + page_geom.outgoing_y,
+                    overlay_alpha * page_geom.outgoing_opacity,
+                );
+            }
+            if ui.active_unfiltered_count() == 0 && page_geom.incoming_opacity > 0.001 {
+                self.queue_empty_folder_text(
+                    ui.page(),
+                    ui,
+                    text,
+                    (vw, vh),
+                    dpr,
+                    ctrl_y + page_geom.incoming_y,
+                    overlay_alpha * page_geom.incoming_opacity,
+                );
+            }
         }
 
         // 4. Bottom skewed segmented controls (`SkewSelector.qml` parity)
@@ -751,92 +774,94 @@ impl PickerRenderer {
         let sel = ui.selector_layout();
         let skew = ui.config().skew_factor;
 
-        // ── Mode selector (普通 / 视差) ──
-        let mode_op = sel.mode_opacity * overlay_alpha;
-        // Sliding highlight pill (#24FFFFFF fill, 1px #32FFFFFF border, radius 5)
-        self.draw_rect(
-            viewport,
-            (sel.mode_pill_center_x, sel.mode_pill_center_y + y_offset),
-            (sel.mode_pill_width, sel.mode_pill_height),
-            skew,
-            5.0,
-            1.0,
-            dpr,
-            [1.0, 1.0, 1.0, (0x24 as f32 / 255.0) * mode_op],
-            [1.0, 1.0, 1.0, (0x32 as f32 / 255.0) * mode_op],
-        );
-
-        for btn in &sel.mode_buttons {
-            let btn_cy = btn.center_y + y_offset;
-            // Button translucent backing
+        if sel.mode_opacity > 0.001 {
+            // ── Mode selector (普通 / 视差) ──
+            let mode_op = sel.mode_opacity * overlay_alpha;
+            // Sliding highlight pill (#24FFFFFF fill, 1px #32FFFFFF border, radius 5)
             self.draw_rect(
                 viewport,
-                (btn.center_x, btn_cy),
-                (btn.width * btn.scale, btn.height * btn.scale),
+                (sel.mode_pill_center_x, sel.mode_pill_center_y + y_offset),
+                (sel.mode_pill_width, sel.mode_pill_height),
                 skew,
-                5.0 * btn.scale,
-                0.0,
+                5.0,
+                1.0,
                 dpr,
-                [1.0, 1.0, 1.0, btn.bg_alpha * mode_op],
-                [0.0, 0.0, 0.0, 0.0],
+                [1.0, 1.0, 1.0, (0x24 as f32 / 255.0) * mode_op],
+                [1.0, 1.0, 1.0, (0x32 as f32 / 255.0) * mode_op],
             );
 
-            // Icon + label centered horizontally (`Row { spacing: 9 }`, icon `16x14`)
-            let content_alpha = btn.content_opacity * mode_op;
-            let label_layout = text.layout_text(btn.label, 13.0 * btn.scale, dpr, 1.0);
-            let icon_w = 16.0 * btn.scale;
-            let spacing = 9.0 * btn.scale;
-            let total_w = icon_w + spacing + label_layout.width;
-            let start_x = btn.center_x - total_w * 0.5;
-            let icon_cx = start_x + icon_w * 0.5;
-            let icon_cy = btn_cy;
-            let icon_alpha = (0xE8 as f32 / 255.0) * content_alpha;
+            for btn in &sel.mode_buttons {
+                let btn_cy = btn.center_y + y_offset;
+                // Button translucent backing
+                self.draw_rect(
+                    viewport,
+                    (btn.center_x, btn_cy),
+                    (btn.width * btn.scale, btn.height * btn.scale),
+                    skew,
+                    5.0 * btn.scale,
+                    0.0,
+                    dpr,
+                    [1.0, 1.0, 1.0, btn.bg_alpha * mode_op],
+                    [0.0, 0.0, 0.0, 0.0],
+                );
 
-            match btn.icon {
-                ModeIcon::Frame => {
-                    // 14x11 hollow rounded rect, radius 1.5, border 1px #E8FFFFFF
-                    self.draw_rect(
-                        viewport,
-                        (icon_cx, icon_cy),
-                        (14.0 * btn.scale, 11.0 * btn.scale),
-                        0.0,
-                        1.5 * btn.scale,
-                        1.0 * btn.scale,
-                        dpr,
-                        [0.0, 0.0, 0.0, 0.0],
-                        [1.0, 1.0, 1.0, icon_alpha],
-                    );
-                }
-                ModeIcon::Layers => {
-                    // 3 skewed vertical bars (1.5 x 12, spacing 4)
-                    let bar_w = 1.5 * btn.scale;
-                    let bar_h = 12.0 * btn.scale;
-                    let step = (1.5 + 4.0) * btn.scale;
-                    for offset_idx in [-1.0_f32, 0.0, 1.0] {
+                // Icon + label centered horizontally (`Row { spacing: 9 }`, icon `16x14`)
+                let content_alpha = btn.content_opacity * mode_op;
+                let label_layout = text.layout_text(btn.label, 13.0 * btn.scale, dpr, 1.0);
+                let icon_w = 16.0 * btn.scale;
+                let spacing = 9.0 * btn.scale;
+                let total_w = icon_w + spacing + label_layout.width;
+                let start_x = btn.center_x - total_w * 0.5;
+                let icon_cx = start_x + icon_w * 0.5;
+                let icon_cy = btn_cy;
+                let icon_alpha = (0xE8 as f32 / 255.0) * content_alpha;
+
+                match btn.icon {
+                    ModeIcon::Frame => {
+                        // 14x11 hollow rounded rect, radius 1.5, border 1px #E8FFFFFF
                         self.draw_rect(
                             viewport,
-                            (icon_cx + offset_idx * step, icon_cy),
-                            (bar_w, bar_h),
-                            skew,
+                            (icon_cx, icon_cy),
+                            (14.0 * btn.scale, 11.0 * btn.scale),
                             0.0,
-                            0.0,
+                            1.5 * btn.scale,
+                            1.0 * btn.scale,
                             dpr,
-                            [1.0, 1.0, 1.0, icon_alpha],
                             [0.0, 0.0, 0.0, 0.0],
+                            [1.0, 1.0, 1.0, icon_alpha],
                         );
                     }
+                    ModeIcon::Layers => {
+                        // 3 skewed vertical bars (1.5 x 12, spacing 4)
+                        let bar_w = 1.5 * btn.scale;
+                        let bar_h = 12.0 * btn.scale;
+                        let step = (1.5 + 4.0) * btn.scale;
+                        for offset_idx in [-1.0_f32, 0.0, 1.0] {
+                            self.draw_rect(
+                                viewport,
+                                (icon_cx + offset_idx * step, icon_cy),
+                                (bar_w, bar_h),
+                                skew,
+                                0.0,
+                                0.0,
+                                dpr,
+                                [1.0, 1.0, 1.0, icon_alpha],
+                                [0.0, 0.0, 0.0, 0.0],
+                            );
+                        }
+                    }
                 }
-            }
 
-            let text_x = start_x + icon_w + spacing;
-            let text_y = btn_cy - label_layout.height * 0.5;
-            // #F5F1EB
-            self.push_text_quads(
-                &label_layout.quads,
-                text_x,
-                text_y,
-                [0.961, 0.945, 0.922, content_alpha],
-            );
+                let text_x = start_x + icon_w + spacing;
+                let text_y = btn_cy - label_layout.height * 0.5;
+                // #F5F1EB
+                self.push_text_quads(
+                    &label_layout.quads,
+                    text_x,
+                    text_y,
+                    [0.961, 0.945, 0.922, content_alpha],
+                );
+            }
         }
 
         // ── Transition selector (7 choices) ──
@@ -976,8 +1001,10 @@ impl PickerRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn queue_empty_folder_text(
         &mut self,
+        page: Page,
         ui: &PickerUi,
         text: &mut TextAtlas,
         viewport: (f32, f32),
@@ -985,14 +1012,16 @@ impl PickerRenderer {
         y_offset: f32,
         overlay_alpha: f32,
     ) {
-        let title = match ui.page() {
+        let title = match page {
+            Page::Layered => "暂无可用的分层壁纸".to_string(),
             Page::Video => "动态壁纸文件夹为空".to_string(),
             Page::Static if ui.config().has_wallpaper_configured => {
                 "No images found in wallpaper folder".to_string()
             }
             Page::Static => "No wallpaper configured".to_string(),
         };
-        let subtitle = match ui.page() {
+        let subtitle = match page {
+            Page::Layered => "将已处理的图层放入 layered/ 下的独立目录".to_string(),
             Page::Video => format!("将视频放入 {}", ui.config().video_folder),
             Page::Static if ui.config().has_wallpaper_configured => {
                 format!("The folder '{}' is empty.", ui.config().wallpaper_folder)

@@ -14,6 +14,7 @@ pub enum Page {
     #[default]
     Static,
     Video,
+    Layered,
 }
 
 impl Page {
@@ -22,6 +23,7 @@ impl Page {
         match self {
             Self::Static => "static",
             Self::Video => "video",
+            Self::Layered => "layered",
         }
     }
 
@@ -30,15 +32,16 @@ impl Page {
         match self {
             Self::Static => 0,
             Self::Video => 1,
+            Self::Layered => 2,
         }
     }
 
-    #[inline]
-    pub const fn toggled(self) -> Self {
-        match self {
-            Self::Static => Self::Video,
-            Self::Video => Self::Static,
-        }
+    fn adjacent(self, forward: bool) -> Option<Self> {
+        const PAGES: [Page; 3] = [Page::Static, Page::Video, Page::Layered];
+        let index = self
+            .index()
+            .checked_add_signed(if forward { 1 } else { -1 })?;
+        PAGES.get(index).copied()
     }
 }
 
@@ -107,6 +110,7 @@ impl Default for PickerConfig {
 pub struct MediaEntry {
     pub file_name: String,
     pub thumbnail_path: String,
+    pub preview_path: String,
     pub original_path: String,
 }
 
@@ -128,6 +132,7 @@ impl MediaEntry {
         Self {
             file_name: entry.file_name.clone(),
             thumbnail_path: thumb_source,
+            preview_path: if entry.file_url.is_empty() { original.clone() } else { decode_file_url(&entry.file_url) },
             original_path: original,
         }
     }
@@ -156,7 +161,7 @@ pub fn filter_entries(entries: &[MediaEntry], query: &str) -> Vec<MediaEntry> {
 
 /// Selects the initial entry index (`CarouselMedia.js::selectedIndex`).
 ///
-/// Prefers `preferred_name` if non-empty, otherwise matches the basename of `current_path`.
+/// Prefers the remembered path or name, then the active path or its basename.
 /// Returns `Some(0)` if `entries` is non-empty and no match is found, or `None` if empty.
 pub fn selected_index(
     entries: &[MediaEntry],
@@ -166,15 +171,19 @@ pub fn selected_index(
     if entries.is_empty() {
         return None;
     }
-    let target_name = preferred_name
-        .filter(|s| !s.is_empty())
-        .or_else(|| current_path.rsplit('/').next().filter(|s| !s.is_empty()));
-    if let Some(name) = target_name
-        && let Some(pos) = entries.iter().position(|e| e.file_name == name)
-    {
-        return Some(pos);
-    }
-    Some(0)
+    preferred_name
+        .filter(|name| !name.is_empty())
+        .and_then(|name| entries.iter().position(|e| e.original_path == name || e.file_name == name))
+        .or_else(|| {
+            (!current_path.is_empty())
+                .then(|| entries.iter().position(|e| e.original_path == current_path))
+                .flatten()
+        })
+        .or_else(|| {
+            let name = current_path.rsplit('/').next().filter(|name| !name.is_empty())?;
+            entries.iter().position(|e| e.file_name == name)
+        })
+        .or(Some(0))
 }
 
 /// Outgoing/incoming page cross-fade & slide geometry (`CarouselMedia.js::pageGeometry`).
@@ -206,6 +215,7 @@ pub struct DaemonStateSnapshot {
     pub transition_type: TransitionType,
     pub current_wallpaper: String,
     pub current_video: String,
+    pub current_layered: String,
     pub busy: bool,
     pub error: String,
 }
@@ -254,19 +264,42 @@ pub enum MouseButton {
 pub enum PickerInput {
     KeyInput(KeyInput),
     TextInput(String),
-    PointerMove { x: f32, y: f32 },
+    PointerMove {
+        x: f32,
+        y: f32,
+    },
     PointerLeave,
-    PointerPress { x: f32, y: f32, button: MouseButton },
-    PointerRelease { x: f32, y: f32, button: MouseButton },
-    PointerClick { x: f32, y: f32, button: MouseButton },
+    PointerPress {
+        x: f32,
+        y: f32,
+        button: MouseButton,
+    },
+    PointerRelease {
+        x: f32,
+        y: f32,
+        button: MouseButton,
+    },
+    PointerClick {
+        x: f32,
+        y: f32,
+        button: MouseButton,
+    },
     /// Vertical/horizontal scroll delta.
     ///
     /// Uses Qt `angleDelta.y` sign convention matching `Carousel.qml`:
-    /// `dy < 0.0` scrolls down toward [`Page::Video`], `dy > 0.0` scrolls up toward [`Page::Static`].
-    PointerWheel { dx: f32, dy: f32 },
+    /// Negative values advance one page, positive values go back one page.
+    PointerWheel {
+        dx: f32,
+        dy: f32,
+    },
     SetCatalog {
         images: Vec<CatalogEntry>,
         videos: Vec<CatalogEntry>,
+    },
+    SetLayeredCatalog(Vec<CatalogEntry>),
+    CatalogError {
+        layered: bool,
+        message: String,
     },
     SetDaemonState(DaemonStateSnapshot),
     SetViewport {
@@ -279,6 +312,9 @@ pub enum PickerInput {
     CycleNext,
     CyclePrevious,
     ShowPage(Page),
+    StepPage {
+        forward: bool,
+    },
     ApplySelection,
 }
 
@@ -286,6 +322,7 @@ pub enum PickerInput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickerActionOut {
     ApplyStatic(String),
+    ApplyLayered(String),
     ApplyVideo(VideoMode, String),
     ToggleMode,
     SelectTransition(TransitionType),
@@ -656,9 +693,11 @@ pub struct PickerUi {
     page: Page,
     images: Vec<MediaEntry>,
     videos: Vec<MediaEntry>,
+    layered: Vec<MediaEntry>,
     active_entries: Vec<MediaEntry>,
+    catalog_errors: [String; 2],
     current_index: usize,
-    remembered_selection: [Option<String>; 2],
+    remembered_selection: [Option<String>; 3],
 
     daemon: DaemonStateSnapshot,
 
@@ -712,6 +751,7 @@ pub struct PickerUi {
     page_direction: f32,
     page_cooldown_s: f32,
     outgoing_cards: Vec<CardLayout>,
+    outgoing_page: Option<Page>,
 
     // Bottom segmented control animations
     mode_pill_index: AnimFloat,
@@ -738,9 +778,11 @@ impl PickerUi {
             page: Page::Static,
             images: Vec::new(),
             videos: Vec::new(),
+            layered: Vec::new(),
             active_entries: Vec::new(),
+            catalog_errors: Default::default(),
             current_index: 0,
-            remembered_selection: [None, None],
+            remembered_selection: [None, None, None],
             daemon: DaemonStateSnapshot::default(),
             search_visible: false,
             search_text: String::new(),
@@ -782,6 +824,7 @@ impl PickerUi {
             page_direction: -1.0,
             page_cooldown_s: 0.0,
             outgoing_cards: Vec::new(),
+            outgoing_page: None,
             mode_pill_index: AnimFloat::new(0.0),
             mode_buttons: [ButtonAnimState::new(true), ButtonAnimState::new(false)],
             transition_pill_index: AnimFloat::new(0.0),
@@ -876,17 +919,17 @@ impl PickerUi {
     }
 
     /// Returns the original static image path that should be decoded at high resolution
-    /// while the user holds on a card (`Some(path)` only on `Page::Static` when held).
+    /// while the user holds on a card (`Some(path)` only on image pages when held).
     pub fn active_hires_path(&self) -> Option<&str> {
-        if !self.visible || self.closing || self.page != Page::Static {
+        if !self.visible || self.closing || self.page == Page::Video {
             return None;
         }
         let idx = self.held_index?;
         let entry = self.active_entries.get(idx)?;
-        if entry.original_path.is_empty() {
+        if entry.preview_path.is_empty() {
             None
         } else {
-            Some(entry.original_path.as_str())
+            Some(entry.preview_path.as_str())
         }
     }
 
@@ -949,7 +992,11 @@ impl PickerUi {
 
     #[inline]
     pub fn error_message(&self) -> &str {
-        &self.daemon.error
+        if self.daemon.error.is_empty() {
+            &self.catalog_errors[usize::from(self.is_layered())]
+        } else {
+            &self.daemon.error
+        }
     }
 
     #[inline]
@@ -978,6 +1025,12 @@ impl PickerUi {
                 incoming_opacity: 1.0,
             }
         }
+    }
+
+    #[inline]
+    pub fn outgoing_empty_page(&self) -> Option<Page> {
+        self.outgoing_page
+            .filter(|page| self.page_entries(*page).is_empty())
     }
 
     #[inline]
@@ -1116,30 +1169,32 @@ impl PickerUi {
                 }
             }
             PickerInput::SetCatalog { images, videos } => {
-                let had_entries = !self.active_entries.is_empty();
-                let current_name = self
-                    .current_entry()
-                    .map(|e| e.file_name.clone())
-                    .filter(|s| !s.is_empty());
-                if let Some(name) = current_name {
-                    self.remembered_selection[self.page.index()] = Some(name);
-                }
+                self.catalog_errors[0].clear();
                 self.images = images.iter().map(MediaEntry::from_catalog).collect();
                 self.videos = videos.iter().map(MediaEntry::from_catalog).collect();
-                self.rebuild_active_entries(!had_entries);
+                if !self.is_layered() {
+                    self.refresh_active_catalog();
+                }
+            }
+            PickerInput::SetLayeredCatalog(scenes) => {
+                self.catalog_errors[1].clear();
+                self.layered = scenes.iter().map(MediaEntry::from_catalog).collect();
+                if self.is_layered() {
+                    self.refresh_active_catalog();
+                }
+            }
+            PickerInput::CatalogError { layered, message } => {
+                self.catalog_errors[usize::from(layered)] = message;
                 self.dirty = true;
             }
             PickerInput::SetDaemonState(snapshot) => {
-                let prev_wallpaper = self.daemon.current_wallpaper.clone();
-                let prev_video = self.daemon.current_video.clone();
+                let old_path = self.active_current_path().to_owned();
                 self.daemon = snapshot;
                 self.sync_selector_targets(false);
-                // If catalog was already loaded and no remembered selection exists, re-sync initial selection when current path arrives.
                 if self.remembered_selection[self.page.index()].is_none()
                     && !self.active_entries.is_empty()
                     && self.held_index.is_none()
-                    && ((self.page == Page::Static && prev_wallpaper != self.daemon.current_wallpaper)
-                        || (self.page == Page::Video && prev_video != self.daemon.current_video))
+                    && old_path != self.active_current_path()
                 {
                     self.rebuild_active_entries(true);
                 }
@@ -1167,6 +1222,9 @@ impl PickerUi {
             }
             PickerInput::ShowPage(target) => {
                 self.request_page_switch(target);
+            }
+            PickerInput::StepPage { forward } => {
+                self.step_page(forward);
             }
             PickerInput::ApplySelection => {
                 if self.visible && !self.closing {
@@ -1228,13 +1286,9 @@ impl PickerUi {
                     }
                     self.wheel_accum += dy;
                     if self.wheel_accum.abs() >= self.config.wheel_threshold {
-                        let target = if self.wheel_accum < 0.0 {
-                            Page::Video
-                        } else {
-                            Page::Static
-                        };
+                        let forward = self.wheel_accum < 0.0;
                         self.wheel_accum = 0.0;
-                        self.request_page_switch(target);
+                        self.step_page(forward);
                     }
                 }
             }
@@ -1315,6 +1369,7 @@ impl PickerUi {
             if !self.page_progress.is_animating() {
                 self.page_animating = false;
                 self.outgoing_cards.clear();
+                self.outgoing_page = None;
                 self.page_cooldown_s = PAGE_COOLDOWN_S;
                 changed = true;
             }
@@ -1360,6 +1415,7 @@ impl PickerUi {
             self.search_display_text.clear();
             self.page_animating = false;
             self.outgoing_cards.clear();
+            self.outgoing_page = None;
             self.page_progress.snap(1.0);
             self.confirming_index = None;
             self.pending_pick_path = None;
@@ -1391,10 +1447,10 @@ impl PickerUi {
                     && !path.is_empty()
                 {
                     match self.page {
+                        Page::Layered => actions_out.push(PickerActionOut::ApplyLayered(path)),
                         Page::Static => actions_out.push(PickerActionOut::ApplyStatic(path)),
-                        Page::Video => {
-                            actions_out.push(PickerActionOut::ApplyVideo(self.daemon.video_mode, path))
-                        }
+                        Page::Video => actions_out
+                            .push(PickerActionOut::ApplyVideo(self.daemon.video_mode, path)),
                     }
                 }
                 actions_out.push(PickerActionOut::Exit);
@@ -1440,7 +1496,7 @@ impl PickerUi {
                 index: i,
                 file_name: entry.file_name.clone(),
                 thumbnail_path: entry.thumbnail_path.clone(),
-                original_path: entry.original_path.clone(),
+                original_path: entry.preview_path.clone(),
                 center_x,
                 center_y: cy,
                 width: anim.width.current,
@@ -1499,6 +1555,11 @@ impl PickerUi {
         let trans_rail_w = trans_count * trans_btn_w + (trans_count - 1.0) * trans_gap;
         let trans_step = trans_btn_w + trans_gap;
 
+        let mode_presence = match self.outgoing_page {
+            Some(Page::Layered) if !self.is_layered() => self.page_progress.current,
+            Some(_) if self.is_layered() => 1.0 - self.page_progress.current,
+            _ => f32::from(!self.is_layered()),
+        };
         let combined_w = mode_rail_w + 40.0 + trans_rail_w;
         let controls_w = (self.viewport_w - 64.0).max(mode_rail_w).min(combined_w);
         let stacked = controls_w < combined_w - 0.5;
@@ -1517,16 +1578,20 @@ impl PickerUi {
             } else {
                 0.0
             };
-        let mode_y = controls_y;
-        let trans_x = controls_x
-            + if stacked {
-                (controls_w - trans_rail_w) * 0.5
-            } else {
-                mode_rail_w + 40.0
-            };
-        let trans_y = controls_y + if stacked { rail_h + 18.0 } else { 0.0 };
+        let mode_y = controls_y + (1.0 - mode_presence) * 12.0;
+        let centered_trans_x = (self.viewport_w - trans_rail_w) * 0.5;
+        let combined_trans_x = if stacked {
+            centered_trans_x
+        } else {
+            controls_x + mode_rail_w + 40.0
+        };
+        let trans_x = centered_trans_x + (combined_trans_x - centered_trans_x) * mode_presence;
+        let trans_y = self.viewport_h - bottom_margin - rail_h;
 
         let mode_available = self.is_mode_available();
+        let mode_enabled = !self
+            .current_path_for_page(self.visible_mode_page())
+            .is_empty();
         let active_mode_idx = self.active_mode_index();
         let active_trans_idx = self.active_transition_index();
 
@@ -1575,10 +1640,12 @@ impl PickerUi {
             .collect();
 
         SelectorLayout {
-            stacked,
+            stacked: stacked && !self.is_layered(),
             mode_available,
-            mode_opacity: if mode_available { 1.0 } else { 0.4 },
-            mode_pill_center_x: mode_x + self.mode_pill_index.current * mode_step + mode_btn_w * 0.5,
+            mode_opacity: mode_presence * if mode_enabled { 1.0 } else { 0.4 },
+            mode_pill_center_x: mode_x
+                + self.mode_pill_index.current * mode_step
+                + mode_btn_w * 0.5,
             mode_pill_center_y: mode_y + rail_h * 0.5,
             mode_pill_width: mode_btn_w,
             mode_pill_height: rail_h,
@@ -1603,7 +1670,7 @@ impl PickerUi {
 
     /// Hit-tests the skewed mode selector buttons (`0` = 普通, `1` = 视差).
     pub fn hit_test_mode_button(&self, x: f32, y: f32) -> Option<usize> {
-        if !self.visible || self.closing {
+        if !self.visible || self.closing || self.is_layered() {
             return None;
         }
         let layout = self.selector_layout();
@@ -1676,27 +1743,41 @@ impl PickerUi {
         match page {
             Page::Static => &self.images,
             Page::Video => &self.videos,
+            Page::Layered => &self.layered,
         }
     }
 
     fn active_current_path(&self) -> &str {
-        match self.page {
+        self.current_path_for_page(self.page)
+    }
+
+    fn current_path_for_page(&self, page: Page) -> &str {
+        match page {
             Page::Static => &self.daemon.current_wallpaper,
             Page::Video => &self.daemon.current_video,
+            Page::Layered => &self.daemon.current_layered,
         }
+    }
+
+    pub fn is_layered(&self) -> bool {
+        self.page == Page::Layered
     }
 
     fn is_mode_available(&self) -> bool {
-        match self.page {
-            Page::Static => !self.daemon.current_wallpaper.is_empty(),
-            Page::Video => !self.daemon.current_video.is_empty(),
-        }
+        !self.is_layered() && !self.active_current_path().is_empty()
+    }
+
+    fn visible_mode_page(&self) -> Page {
+        self.outgoing_page
+            .filter(|_| self.is_layered())
+            .unwrap_or(self.page)
     }
 
     fn active_mode_index(&self) -> usize {
-        let is_parallax = match self.page {
+        let is_parallax = match self.visible_mode_page() {
             Page::Static => self.daemon.wallpaper_mode == WallpaperMode::Parallax,
             Page::Video => self.daemon.video_mode == VideoMode::Parallax,
+            Page::Layered => false,
         };
         usize::from(is_parallax)
     }
@@ -1719,6 +1800,7 @@ impl PickerUi {
     fn initial_page_for_engine(engine: EngineKind) -> Page {
         match engine {
             EngineKind::Video => Page::Video,
+            EngineKind::Layered => Page::Layered,
             EngineKind::Full | EngineKind::Simple => Page::Static,
         }
     }
@@ -1770,7 +1852,7 @@ impl PickerUi {
         self.closing = false;
         self.page = Self::initial_page_for_engine(self.daemon.engine);
         self.reset_drag_state();
-        self.remembered_selection = [None, None];
+        self.remembered_selection = [None, None, None];
         self.search_text.clear();
         self.search_display_text.clear();
         self.search_visible = false;
@@ -1780,6 +1862,7 @@ impl PickerUi {
         self.confirm_elapsed_s = 0.0;
         self.page_animating = false;
         self.outgoing_cards.clear();
+        self.outgoing_page = None;
         self.page_progress.snap(1.0);
         self.wheel_accum = 0.0;
         self.panel_progress.snap(0.0);
@@ -1818,6 +1901,15 @@ impl PickerUi {
         self.dismiss_search(SEARCH_PANEL_CLOSE_DURATION_S);
         self.panel_progress
             .set_target(0.0, PANEL_CLOSE_DURATION_S, EasingKind::OutCubic);
+        self.dirty = true;
+    }
+
+    fn refresh_active_catalog(&mut self) {
+        let had_entries = !self.active_entries.is_empty();
+        if let Some(entry) = self.current_entry() {
+            self.remembered_selection[self.page.index()] = Some(entry.original_path.clone());
+        }
+        self.rebuild_active_entries(!had_entries);
         self.dirty = true;
     }
 
@@ -1928,9 +2020,9 @@ impl PickerUi {
         };
 
         let target_hi_res = if is_held
-            && self.page == Page::Static
+            && self.page != Page::Video
             && let Some(entry) = self.active_entries.get(index)
-            && self.hi_res_ready_path.as_deref() == Some(entry.original_path.as_str())
+            && self.hi_res_ready_path.as_deref() == Some(entry.preview_path.as_str())
         {
             1.0
         } else {
@@ -2071,7 +2163,7 @@ impl PickerUi {
         self.hi_res_ready_path = None;
         self.reset_hold_timer();
         if let Some(entry) = self.active_entries.get(self.current_index) {
-            self.remembered_selection[self.page.index()] = Some(entry.file_name.clone());
+            self.remembered_selection[self.page.index()] = Some(entry.original_path.clone());
         }
         self.scroll_index.set_target(
             self.current_index as f32,
@@ -2109,6 +2201,12 @@ impl PickerUi {
         self.set_current_index(next);
     }
 
+    fn step_page(&mut self, forward: bool) {
+        if let Some(target) = self.page.adjacent(forward) {
+            self.request_page_switch(target);
+        }
+    }
+
     fn request_page_switch(&mut self, target: Page) -> bool {
         if target == self.page
             || !self.visible
@@ -2121,10 +2219,15 @@ impl PickerUi {
             return false;
         }
         if let Some(entry) = self.current_entry() {
-            self.remembered_selection[self.page.index()] = Some(entry.file_name.clone());
+            self.remembered_selection[self.page.index()] = Some(entry.original_path.clone());
         }
         self.outgoing_cards = self.card_layouts();
-        self.page_direction = if target == Page::Video { -1.0 } else { 1.0 };
+        self.outgoing_page = Some(self.page);
+        self.page_direction = if target.index() > self.page.index() {
+            -1.0
+        } else {
+            1.0
+        };
         self.page = target;
         self.dismiss_search(SEARCH_CLOSE_DURATION_S);
         self.search_text.clear();
@@ -2472,7 +2575,7 @@ impl PickerUi {
         self.hi_res_ready_path = None;
         self.reset_hold_timer();
         if let Some(entry) = self.active_entries.get(self.current_index) {
-            self.remembered_selection[self.page.index()] = Some(entry.file_name.clone());
+            self.remembered_selection[self.page.index()] = Some(entry.original_path.clone());
         }
         let dist = (target_idx as f32 - self.scroll_index.current).abs();
         let dur = (0.20 + dist * 0.04).clamp(0.20, 0.38);

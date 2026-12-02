@@ -54,6 +54,8 @@ dependencies = [
  "khronos-egl",
  "log",
  "rustix",
+ "serde",
+ "serde_json",
  "smithay-client-toolkit",
  "thiserror",
  "wayland-client",

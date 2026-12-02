@@ -5,8 +5,9 @@
 use glow::HasContext;
 
 use crate::error::{GfxError, Result};
+use crate::math::TransitionSpec;
 
-const SCREEN_QUAD_VERT_BODY: &str = r#"
+pub(crate) const SCREEN_QUAD_VERT_BODY: &str = r#"
 out vec2 v_uv;
 void main() {
     // Fullscreen triangle covering NDC [-1, 1]^2.
@@ -39,7 +40,8 @@ vec4 sampleSlot(sampler2D primaryTex, sampler2D uvTex, int mode, vec2 uv) {
         float b = yScaled + 1.8556 * cbcr.x;
         return vec4(clamp(vec3(r, g, b), 0.0, 1.0), 1.0);
     }
-    vec4 c = texture(primaryTex, uv);
+    // Mode 3 samples a scene rendered into an OpenGL framebuffer.
+    vec4 c = texture(primaryTex, mode == 3 ? vec2(uv.x, 1.0 - uv.y) : uv);
     if (mode == 1) {
         c = c.bgra;
     }
@@ -217,6 +219,13 @@ pub struct SlotBlitProgram {
     pub u_uv_source: Option<glow::UniformLocation>,
 }
 
+pub(crate) struct TransitionSource {
+    pub primary: Option<glow::Texture>,
+    pub secondary: Option<glow::Texture>,
+    pub mode: i32,
+    pub rect: [f32; 4],
+}
+
 pub struct ShaderPrograms {
     pub empty_vao: glow::VertexArray,
     pub transition: TransitionProgram,
@@ -304,6 +313,58 @@ impl ShaderPrograms {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_transition(
+        &self,
+        gl: &glow::Context,
+        target: Option<glow::Framebuffer>,
+        size: (u32, u32),
+        sources: [TransitionSource; 2],
+        spec: TransitionSpec,
+        progress: f32,
+    ) {
+        let [old, new] = sources;
+        let [dx, dy] = spec.direction_vec();
+        let p = &self.transition;
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, target);
+            gl.viewport(0, 0, size.0 as i32, size.1 as i32);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::BLEND);
+            gl.use_program(Some(p.program));
+            gl.bind_vertex_array(Some(self.empty_vao));
+
+            gl.uniform_1_f32(p.u_transition_progress.as_ref(), progress);
+            gl.uniform_1_i32(p.u_effect_kind.as_ref(), spec.effect.shader_kind());
+            gl.uniform_2_f32(p.u_resolution.as_ref(), size.0 as f32, size.1 as f32);
+            gl.uniform_4_f32_slice(p.u_old_rect.as_ref(), &old.rect);
+            gl.uniform_4_f32_slice(p.u_new_rect.as_ref(), &new.rect);
+            gl.uniform_2_f32(p.u_origin.as_ref(), spec.position[0], spec.position[1]);
+            gl.uniform_2_f32(p.u_direction.as_ref(), dx, dy);
+            gl.uniform_2_f32(p.u_wave.as_ref(), spec.wave[0], spec.wave[1]);
+            gl.uniform_1_f32(p.u_opacity.as_ref(), 1.0);
+            gl.uniform_1_i32(p.u_old_mode.as_ref(), old.mode);
+            gl.uniform_1_i32(p.u_new_mode.as_ref(), new.mode);
+
+            for (i, (uniform, texture)) in [
+                (&p.u_old_source, old.primary),
+                (&p.u_old_uv_source, old.secondary.or(old.primary)),
+                (&p.u_new_source, new.primary),
+                (&p.u_new_uv_source, new.secondary.or(new.primary)),
+            ].into_iter().enumerate() {
+                gl.active_texture(glow::TEXTURE0 + i as u32);
+                gl.bind_texture(glow::TEXTURE_2D, texture);
+                gl.uniform_1_i32(uniform.as_ref(), i as i32);
+            }
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+
+            for unit in (0..4).rev() {
+                gl.active_texture(glow::TEXTURE0 + unit);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            }
+        }
+    }
+
     pub fn destroy(&self, gl: &glow::Context) {
         unsafe {
             gl.delete_program(self.transition.program);
@@ -332,7 +393,7 @@ fn compile_shader(gl: &glow::Context, shader_type: u32, src: &str, stage: &'stat
     }
 }
 
-fn link_program(
+pub(crate) fn link_program(
     gl: &glow::Context,
     vert_src: &str,
     frag_src: &str,

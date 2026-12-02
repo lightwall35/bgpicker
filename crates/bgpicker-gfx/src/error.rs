@@ -27,6 +27,9 @@ pub enum GfxError {
     #[error("failed to decode image '{path}': {detail}")]
     ImageDecode { path: String, detail: String },
 
+    #[error("failed to write image '{path}': {detail}")]
+    ImageWrite { path: String, detail: String },
+
     #[error("invalid frame input: {0}")]
     InvalidFrame(String),
 

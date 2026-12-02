@@ -105,6 +105,7 @@ pub enum EngineKind {
     Full,
     Simple,
     Video,
+    Layered,
 }
 
 impl EngineKind {
@@ -113,6 +114,7 @@ impl EngineKind {
             Self::Full => "full",
             Self::Simple => "simple",
             Self::Video => "video",
+            Self::Layered => "layered",
         }
     }
 }
@@ -125,6 +127,7 @@ impl FromStr for EngineKind {
             "full" => Ok(Self::Full),
             "simple" => Ok(Self::Simple),
             "video" => Ok(Self::Video),
+            "layered" => Ok(Self::Layered),
             other => Err(PathsError::InvalidValue {
                 field: "engine",
                 value: other.to_string(),
@@ -278,6 +281,10 @@ impl BgPickerPaths {
         self.state_dir.join("engine")
     }
 
+    pub fn layered_wallpaper_file(&self) -> PathBuf {
+        self.state_dir.join("layered-wallpaper")
+    }
+
     pub fn backdrop_parallax_file(&self) -> PathBuf {
         self.state_dir.join("backdrop_parallax")
     }
@@ -407,6 +414,8 @@ pub struct PersistedState {
     pub mode: WallpaperMode,
     pub backdrop_parallax: BackdropParallax,
     pub current_wallpaper: Option<PathBuf>,
+    #[serde(default)]
+    pub layered_wallpaper: Option<PathBuf>,
     pub video_wallpaper: Option<PathBuf>,
     pub video_mode: VideoMode,
     #[serde(default = "default_true")]
@@ -422,6 +431,7 @@ impl Default for PersistedState {
             mode: WallpaperMode::default(),
             backdrop_parallax: BackdropParallax::default(),
             current_wallpaper: None,
+            layered_wallpaper: None,
             video_wallpaper: None,
             video_mode: VideoMode::default(),
             startup_placeholder: true,
@@ -446,6 +456,9 @@ impl PersistedState {
         let current_wallpaper = read_trimmed(&paths.current_wallpaper_file())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let layered_wallpaper = read_trimmed(&paths.layered_wallpaper_file())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
         let video_wallpaper = read_trimmed(&paths.video_wallpaper_file())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
@@ -460,6 +473,7 @@ impl PersistedState {
             mode,
             backdrop_parallax,
             current_wallpaper,
+            layered_wallpaper,
             video_wallpaper,
             video_mode,
             startup_placeholder,

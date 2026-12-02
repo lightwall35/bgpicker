@@ -13,7 +13,7 @@ use crate::math::{
     KawaseSettings, TransitionEffect, TransitionSpec, compute_mode_geometry,
     ease_in_out_cubic, ease_out_cubic, ease_transition_bezier,
 };
-use crate::shaders::ShaderPrograms;
+use crate::shaders::{ShaderPrograms, TransitionSource};
 
 /// Role of a rendered layer-shell surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +156,10 @@ impl LayerPipeline {
     #[inline]
     pub fn mark_dirty(&mut self) {
         self.needs_redraw = true;
+    }
+
+    pub(crate) fn mark_clean(&mut self) {
+        self.needs_redraw = false;
     }
 
     /// Total number of Dual-Kawase blur recomputations performed by this pipeline.
@@ -417,11 +421,6 @@ impl LayerPipeline {
         };
         let new_slot = &self.slots[front_idx];
 
-        let effect_kind = if self.transition_active && has_old {
-            self.transition_spec.effect.shader_kind()
-        } else {
-            TransitionEffect::None.shader_kind()
-        };
         let t_progress = if self.transition_active && has_old {
             self.transition_progress
         } else {
@@ -457,54 +456,21 @@ impl LayerPipeline {
             animated_progress,
             new_mode_blend,
         );
-        let dir = spec.direction_vec();
-        let p = &programs.transition;
-
-        let (old_mode, old_src, old_uv_src) = slot_render_binding(old_slot, use_cached_blur);
-        let (new_mode, new_src, new_uv_src) = slot_render_binding(new_slot, use_cached_blur);
-
-        unsafe {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
-            gl.viewport(0, 0, w as i32, h as i32);
-            gl.disable(glow::DEPTH_TEST);
-            gl.disable(glow::BLEND);
-            gl.use_program(Some(p.program));
-            gl.bind_vertex_array(Some(programs.empty_vao));
-
-            gl.uniform_1_f32(p.u_transition_progress.as_ref(), t_progress);
-            gl.uniform_1_i32(p.u_effect_kind.as_ref(), effect_kind);
-            gl.uniform_2_f32(p.u_resolution.as_ref(), fw, fh);
-            let or = old_geom.as_rect_uniform();
-            gl.uniform_4_f32(p.u_old_rect.as_ref(), or[0], or[1], or[2], or[3]);
-            let nr = new_geom.as_rect_uniform();
-            gl.uniform_4_f32(p.u_new_rect.as_ref(), nr[0], nr[1], nr[2], nr[3]);
-            gl.uniform_2_f32(p.u_origin.as_ref(), spec.position[0], spec.position[1]);
-            gl.uniform_2_f32(p.u_direction.as_ref(), dir[0], dir[1]);
-            gl.uniform_2_f32(p.u_wave.as_ref(), spec.wave[0], spec.wave[1]);
-            gl.uniform_1_f32(p.u_opacity.as_ref(), 1.0);
-
-            gl.uniform_1_i32(p.u_old_mode.as_ref(), old_mode);
-            gl.uniform_1_i32(p.u_new_mode.as_ref(), new_mode);
-
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, old_src);
-            gl.uniform_1_i32(p.u_old_source.as_ref(), 0);
-
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, old_uv_src);
-            gl.uniform_1_i32(p.u_old_uv_source.as_ref(), 1);
-
-            gl.active_texture(glow::TEXTURE2);
-            gl.bind_texture(glow::TEXTURE_2D, new_src);
-            gl.uniform_1_i32(p.u_new_source.as_ref(), 2);
-
-            gl.active_texture(glow::TEXTURE3);
-            gl.bind_texture(glow::TEXTURE_2D, new_uv_src);
-            gl.uniform_1_i32(p.u_new_uv_source.as_ref(), 3);
-
-            gl.draw_arrays(glow::TRIANGLES, 0, 3);
-            gl.bind_texture(glow::TEXTURE_2D, None);
-        }
+        let source = |slot, rect| {
+            let (mode, primary, secondary) = slot_render_binding(slot, use_cached_blur);
+            TransitionSource { primary, secondary, mode, rect }
+        };
+        programs.draw_transition(
+            gl,
+            target_fbo,
+            (w, h),
+            [
+                source(old_slot, old_geom.as_rect_uniform()),
+                source(new_slot, new_geom.as_rect_uniform()),
+            ],
+            spec,
+            t_progress,
+        );
 
         self.needs_redraw = false;
         Ok(())

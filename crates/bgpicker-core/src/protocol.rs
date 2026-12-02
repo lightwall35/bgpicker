@@ -45,6 +45,7 @@ pub enum EngineAction {
     Full,
     Simple,
     Video,
+    Layered,
     Toggle,
 }
 
@@ -127,6 +128,12 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "BackdropOverride::is_auto")]
         backdrop: BackdropOverride,
     },
+    ApplyLayered {
+        path: PathBuf,
+        #[serde(default)]
+        only_if_active: bool,
+    },
+    LayeredCatalog,
     SetMode {
         mode: ModeAction,
         #[serde(default, skip_serializing_if = "BackdropOverride::is_auto")]
@@ -204,6 +211,8 @@ pub struct DaemonStatus {
     pub engine: EngineKind,
     pub mode: WallpaperMode,
     pub current_wallpaper: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_layered: Option<PathBuf>,
     pub video_mode: VideoMode,
     pub current_video: Option<PathBuf>,
     pub backdrop_parallax: bool,

@@ -21,6 +21,7 @@ use bgpicker_daemon::ctl::{parse_args, CtlCommand, PickerAction, VideoSubcommand
 use bgpicker_daemon::daemon::{DaemonInstance, DaemonOptions};
 use bgpicker_daemon::renderer::RendererBackend;
 use bgpicker_daemon::video::{RealVideoBackend, VideoBackend, VideoReadyFrame};
+use bgpicker_gfx::layered::LayeredSceneSpec;
 use bgpicker_gfx::{
     FrameInput, FrameModeTargets, KawaseSettings, LayerRole, LayerTargets, OutputSnapshot,
     ParallaxSettings, SurfaceSnapshot, TransitionEffect, TransitionSpec,
@@ -82,6 +83,7 @@ fn write_tiny_png(path: &Path) {
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 enum RecordedRenderOp {
+    ApplyLayered { layers: usize, backdrop: String, effect: TransitionEffect },
     ApplyFrame {
         media_key: String,
         effect: TransitionEffect,
@@ -151,6 +153,17 @@ impl MockRenderer {
 impl RendererBackend for MockRenderer {
     fn decode_image(&self, path: &Path, max_texture_size: u32) -> Result<FrameInput, String> {
         FrameInput::from_image_path(path, max_texture_size).map_err(|e| e.to_string())
+    }
+
+    fn apply_layered(
+        &self, spec: LayeredSceneSpec, backdrop: FrameInput, transition: TransitionSpec,
+    ) -> Result<(), String> {
+        self.ops.lock().unwrap().push(RecordedRenderOp::ApplyLayered {
+            layers: spec.images.len(),
+            backdrop: backdrop.media_key,
+            effect: transition.effect,
+        });
+        Ok(())
     }
 
     fn apply_frame(
@@ -3378,4 +3391,158 @@ if os.path.exists(sock_path):
     );
     assert!(events.contains("DAEMON_STARTUP_SEED") && events.contains("DAEMON_STARTUP_SETTLE"));
     assert!(run_ctl(&["stop"]).status.success());
+}
+
+#[test]
+fn layered_catalog_filters_scenes_and_engine_preserves_static_wallpaper() {
+    let tmp = TempDir::new("layered");
+    let paths = isolated_paths(tmp.path());
+    let proj = tmp.path().join("project");
+    let ordinary = proj.join("wallpapers/ordinary.png");
+    fs::create_dir_all(ordinary.parent().unwrap()).unwrap();
+    write_tiny_png(&ordinary);
+    atomic_write_text(&paths.current_wallpaper_file(), &ordinary.to_string_lossy()).unwrap();
+
+    let valid = proj.join("layered/spring");
+    let invalid = proj.join("layered/incomplete");
+    let unregistered = proj.join("layered-unregistered");
+    for dir in [&valid, &invalid, &unregistered] {
+        fs::create_dir_all(dir).unwrap();
+        write_tiny_png(&dir.join("01-back.png"));
+    }
+    write_tiny_png(&valid.join("02-foreground.png"));
+    write_tiny_png(&unregistered.join("02-foreground.png"));
+    fs::write(
+        invalid.join("02-mismatch.png"),
+        include_bytes!("../../../tests/fixtures/blue.png"),
+    ).unwrap();
+
+    let renderer = Arc::new(MockRenderer::new());
+    let mut daemon = DaemonInstance::start_with_backends(
+        DaemonOptions {
+            paths: paths.clone(), project_dir: proj.clone(), restore_on_start: false,
+            enable_niri: false, enable_settings_watch: false,
+        },
+        renderer.clone(), Arc::new(MockVideo::new()),
+    ).unwrap();
+    let client = IpcClient::new(daemon.socket_path());
+    let resp = client.call(&Request::LayeredCatalog).unwrap();
+    let Some(ResponseData::Catalog(catalog)) = resp.data else { panic!("{resp:?}") };
+    assert_eq!(catalog.images.len(), 1);
+    assert_eq!(catalog.images[0].original_path, valid.to_string_lossy());
+    assert!(catalog.videos.is_empty());
+
+    let apply = |path, only_if_active| client.call(&Request::ApplyLayered { path, only_if_active }).unwrap();
+    assert!(!apply(valid.clone(), true).ok);
+    // An explicit path from the old layout resolves to the canonical scene.
+    assert!(apply(proj.join("layered-spring"), false).ok);
+    assert!(!apply(invalid, true).ok);
+    let saved = PersistedState::load(&paths);
+    assert_eq!(saved.engine, EngineKind::Layered);
+    assert_eq!(saved.layered_wallpaper, Some(valid.clone()));
+    assert_eq!(saved.current_wallpaper.as_ref(), Some(&ordinary));
+
+    assert!(client.call(&Request::Restore).unwrap().ok);
+    let second = valid.with_file_name("winter");
+    fs::create_dir_all(&second).unwrap();
+    write_tiny_png(&second.join("01-back.png"));
+    write_tiny_png(&second.join("02-foreground.png"));
+    assert!(client.call(&Request::SetTransition { transition_type: TransitionType::Grow }).unwrap().ok);
+    assert!(apply(second.clone(), true).ok);
+    let effects: Vec<_> = renderer.take_ops().into_iter().filter_map(|op| match op {
+        RecordedRenderOp::ApplyLayered { layers: 2, effect, .. } => Some(effect),
+        _ => None,
+    }).collect();
+    assert_eq!(effects, [TransitionEffect::Fade, TransitionEffect::None, TransitionEffect::Grow]);
+    assert!(client.call(&Request::SetEngine { engine: EngineAction::Full }).unwrap().ok);
+    assert_eq!(PersistedState::load(&paths).engine, EngineKind::Full);
+    assert_eq!(PersistedState::load(&paths).layered_wallpaper, Some(second.clone()));
+    // Returning to the same scene from another engine still uses the configured transition.
+    assert!(apply(second, false).ok);
+    assert!(renderer.take_ops().iter().any(|op| matches!(op,
+        RecordedRenderOp::ApplyLayered { effect: TransitionEffect::Grow, .. }
+    )));
+    daemon.shutdown();
+}
+
+#[test]
+fn layered_supports_backdrop_parallax_and_startup_placeholders() {
+    use bgpicker_core::{resolve_startup_placeholders, PersistedState};
+
+    let tmp = TempDir::new("layered-sync-splash");
+    let paths = isolated_paths(tmp.path());
+    let proj = tmp.path().join("project");
+    let scene = proj.join("layered/spring");
+    let blur_img = tmp.path().join("cache/bgpicker/blur/layered_blur.png");
+    fs::create_dir_all(&scene).unwrap();
+    fs::create_dir_all(blur_img.parent().unwrap()).unwrap();
+    write_tiny_png(&scene.join("01-back.png"));
+    write_tiny_png(&scene.join("02-front.png"));
+    write_tiny_png(&scene.join("preview-composite.jpg"));
+    write_tiny_png(&blur_img);
+
+    atomic_write_text(&paths.engine_file(), "layered").unwrap();
+    atomic_write_text(&paths.layered_wallpaper_file(), &scene.to_string_lossy()).unwrap();
+    atomic_write_text(&paths.legacy_swaybg_cache_file(), &blur_img.to_string_lossy()).unwrap();
+    atomic_write_text(&paths.backdrop_parallax_file(), "off").unwrap();
+
+    // 1. Startup placeholder resolves layered preview & backdrop cache.
+    let persisted = PersistedState::load(&paths);
+    let (fg, bg) = resolve_startup_placeholders(&paths, &proj, &persisted);
+    assert_eq!(fg, Some(scene.join("preview-composite.jpg")));
+    assert_eq!(bg, Some(blur_img));
+
+    // 2. Backdrop parallax works in layered engine and StartupSeed/StartupSettle restore cleanly.
+    let renderer = Arc::new(MockRenderer::new());
+    let mut daemon = DaemonInstance::start_with_backends(
+        DaemonOptions {
+            paths: paths.clone(),
+            project_dir: proj.clone(),
+            restore_on_start: false,
+            enable_niri: false,
+            enable_settings_watch: false,
+        },
+        renderer.clone(),
+        Arc::new(MockVideo::new()),
+    )
+    .unwrap();
+    let client = IpcClient::new(daemon.socket_path());
+
+    let seed = client.call(&Request::StartupSeed { placeholder: fg }).unwrap();
+    assert_eq!(seed.data, Some(ResponseData::Message("seeded".into())));
+    assert!(client.call(&Request::StartupSettle).unwrap().ok);
+    assert!(renderer.take_ops().iter().any(|op| matches!(
+        op,
+        RecordedRenderOp::ApplyLayered {
+            layers: 2,
+            effect: TransitionEffect::None,
+            ..
+        }
+    )));
+
+    let toggle = client
+        .call(&Request::BackdropParallax {
+            action: BackdropAction::Toggle,
+        })
+        .unwrap();
+    assert!(toggle.ok, "expected backdrop_parallax allowed in layered: {toggle:?}");
+    let status = match client.call(&Request::Status).unwrap().data {
+        Some(ResponseData::Status(st)) => st,
+        other => panic!("unexpected status: {other:?}"),
+    };
+    assert!(status.backdrop_parallax);
+    assert_eq!(
+        PersistedState::load(&paths).backdrop_parallax,
+        bgpicker_core::BackdropParallax::On
+    );
+    assert!(renderer.take_ops().iter().any(|op| matches!(
+        op,
+        RecordedRenderOp::SetMode {
+            parallax: true,
+            targets: LayerTargets::BackdropOnly,
+            ..
+        }
+    )));
+
+    daemon.shutdown();
 }

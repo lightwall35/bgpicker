@@ -65,6 +65,7 @@ fn setup_open_ui() -> PickerUi {
         transition_type: TransitionType::Fade,
         current_wallpaper: "/wallpapers/beta_ocean.jpg".to_string(),
         current_video: "/dynamic/clip_neon.mkv".to_string(),
+        current_layered: String::new(),
         busy: false,
         error: String::new(),
     }));
@@ -715,6 +716,7 @@ fn headless_gpu_single_pass_skewed_card_cjk_atlas_and_teardown() {
     let entry = bgpicker_picker::MediaEntry {
         file_name: "orig.png".to_string(),
         thumbnail_path: thumb_str.clone(),
+        preview_path: orig_str.clone(),
         original_path: orig_str.clone(),
     };
     thumbs.sync_visible_window(&[entry], 0);
@@ -1221,6 +1223,7 @@ fn video_engine_opens_on_video_page_syncs_pill_and_toggles_mode() {
         transition_type: TransitionType::Fade,
         current_wallpaper: "/wallpapers/beta_ocean.jpg".to_string(),
         current_video: "/dynamic/clip_neon.mkv".to_string(),
+        current_layered: String::new(),
         busy: false,
         error: String::new(),
     };
@@ -1289,6 +1292,7 @@ fn video_engine_opens_on_video_page_syncs_pill_and_toggles_mode() {
         transition_type: TransitionType::Wave,
         current_wallpaper: "/wallpapers/alpha_forest.png".to_string(),
         current_video: "/dynamic/clip_snow.webm".to_string(),
+        current_layered: String::new(),
         busy: false,
         error: String::new(),
     }));
@@ -1332,6 +1336,7 @@ fn static_engines_open_on_static_page_and_daemon_state_does_not_yank_manual_page
             transition_type: TransitionType::Fade,
             current_wallpaper: "/wallpapers/gamma_sunset.webp".to_string(),
             current_video: "/dynamic/clip_rain.mp4".to_string(),
+            current_layered: String::new(),
             busy: false,
             error: String::new(),
         }));
@@ -1358,6 +1363,7 @@ fn static_engines_open_on_static_page_and_daemon_state_does_not_yank_manual_page
         transition_type: TransitionType::Fade,
         current_wallpaper: "/wallpapers/beta_ocean.jpg".to_string(),
         current_video: "/dynamic/clip_neon.mkv".to_string(),
+        current_layered: String::new(),
         busy: false,
         error: String::new(),
     };
@@ -1744,4 +1750,140 @@ fn search_box_open_close_animation_interrupt_and_page_switch_snapshot() {
     assert_eq!(acts, vec![PickerActionOut::Exit]);
     assert!((ui.search_progress() - 0.0).abs() < 1e-4);
     assert_eq!(ui.search_render_text(), "");
+}
+
+#[test]
+fn wheel_browses_all_three_catalogs_and_can_apply_layered_from_static() {
+    let mut ui = setup_open_ui();
+    let original_static = ui.current_entry().unwrap().original_path.clone();
+    let daemon = DaemonStateSnapshot {
+        current_layered: "/layered/layered-spring".into(),
+        ..ui.daemon_state().clone()
+    };
+    ui.handle_input(PickerInput::SetDaemonState(daemon.clone()));
+    ui.handle_input(PickerInput::SetLayeredCatalog(vec![
+        make_entry("gothic", "/layered"),
+        CatalogEntry {
+            file_name: "spring".into(),
+            file_url: "file:///layered/layered-spring/preview-composite.jpg".into(),
+            ..make_entry("layered-spring", "/layered")
+        },
+    ]));
+
+    let scroll = |ui: &mut PickerUi, dy| {
+        assert!(
+            ui.handle_input(PickerInput::PointerWheel { dx: 0.0, dy })
+                .is_empty()
+        );
+    };
+    let settle = |ui: &mut PickerUi| {
+        let mut actions = Vec::new();
+        for _ in 0..40 {
+            ui.tick(0.016, &mut actions);
+        }
+        assert!(actions.is_empty());
+    };
+
+    scroll(&mut ui, 120.0);
+    assert_eq!(ui.page(), Page::Static);
+    scroll(&mut ui, -120.0);
+    assert_eq!(ui.page(), Page::Video);
+    assert!(ui.current_page_geometry().incoming_y > 0.0);
+    assert!(
+        ui.current_entry()
+            .unwrap()
+            .original_path
+            .starts_with("/dynamic/")
+    );
+    settle(&mut ui);
+
+    scroll(&mut ui, -120.0);
+    assert_eq!(ui.page(), Page::Layered);
+    assert!(ui.current_page_geometry().incoming_y > 0.0);
+    assert!(ui.selector_layout().mode_opacity > 0.0);
+    assert_eq!(ui.active_unfiltered_count(), 2);
+    assert_eq!(
+        ui.current_entry().unwrap().original_path,
+        "/layered/layered-spring"
+    );
+    assert_eq!(
+        ui.card_layouts()
+            .into_iter()
+            .find(|card| card.index == 1)
+            .unwrap()
+            .original_path,
+        "/layered/layered-spring/preview-composite.jpg"
+    );
+    settle(&mut ui);
+    scroll(&mut ui, -120.0);
+    assert_eq!(ui.page(), Page::Layered);
+
+    scroll(&mut ui, 120.0);
+    assert_eq!(ui.page(), Page::Video);
+    assert!(ui.current_page_geometry().incoming_y < 0.0);
+    assert_eq!(ui.selector_layout().mode_opacity, 0.0);
+    settle(&mut ui);
+    scroll(&mut ui, 120.0);
+    assert_eq!(ui.page(), Page::Static);
+    assert_eq!(ui.current_entry().unwrap().original_path, original_static);
+    settle(&mut ui);
+
+    ui.handle_input(PickerInput::SetDaemonState(DaemonStateSnapshot {
+        engine: EngineKind::Layered,
+        ..daemon.clone()
+    }));
+    assert_eq!(ui.page(), Page::Static);
+    ui.handle_input(PickerInput::SetDaemonState(daemon));
+
+    scroll(&mut ui, -120.0);
+    settle(&mut ui);
+    scroll(&mut ui, -120.0);
+    settle(&mut ui);
+    let layout = ui.selector_layout();
+    let grow = layout
+        .transition_buttons
+        .iter()
+        .find(|btn| btn.transition == TransitionType::Grow)
+        .unwrap();
+    assert_eq!(layout.mode_opacity, 0.0);
+    assert!(
+        ui.hit_test_mode_button(
+            layout.mode_buttons[0].center_x,
+            layout.mode_buttons[0].center_y
+        )
+        .is_none()
+    );
+    assert_eq!(
+        ui.handle_input(PickerInput::PointerClick {
+            x: grow.center_x,
+            y: grow.center_y,
+            button: MouseButton::Left,
+        }),
+        vec![PickerActionOut::SelectTransition(TransitionType::Grow)]
+    );
+    ui.handle_input(PickerInput::ApplySelection);
+    let mut actions = Vec::new();
+    for _ in 0..24 {
+        ui.tick(0.016, &mut actions);
+    }
+    assert!(actions.contains(&PickerActionOut::ApplyLayered(
+        "/layered/layered-spring".into()
+    )));
+}
+
+#[test]
+fn a_new_picker_opens_on_the_layered_page_when_layered_is_active() {
+    let mut ui = PickerUi::new(PickerConfig::default(), 1920.0, 1080.0);
+    ui.handle_input(PickerInput::SetDaemonState(DaemonStateSnapshot {
+        engine: EngineKind::Layered,
+        ..DaemonStateSnapshot::default()
+    }));
+    ui.handle_input(PickerInput::StartOpen);
+    assert_eq!(ui.page(), Page::Layered);
+    ui.handle_input(PickerInput::SetCatalog {
+        images: sample_images(),
+        videos: sample_videos(),
+    });
+    assert_eq!(ui.active_unfiltered_count(), 0);
+    assert_eq!(ui.selector_layout().mode_opacity, 0.0);
 }

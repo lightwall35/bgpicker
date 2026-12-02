@@ -41,11 +41,13 @@ use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
 
+use crate::blur::DualKawaseBlur;
 use crate::egl::EglContext;
 use crate::error::{GfxError, Result};
 use crate::frame::FrameInput;
 use crate::layer::{LayerPipeline, LayerRole};
-use crate::math::{KawaseSettings, ParallaxSettings, TransitionSpec};
+use crate::layered::{LayeredScene, LayeredSceneSpec, WallpaperTransitionTargets};
+use crate::math::{KawaseSettings, ParallaxSettings, TransitionEffect, TransitionSpec, ease_transition_bezier};
 use crate::shaders::ShaderPrograms;
 use crate::splash::{ActiveSplash, StartupSplashSpec};
 
@@ -83,6 +85,12 @@ pub struct FrameModeTargets {
 /// Commands accepted by a running [`WaylandRenderer`] via [`RendererHandle`].
 #[derive(Debug, Clone)]
 pub enum RenderCommand {
+    ApplyLayered {
+        spec: LayeredSceneSpec,
+        backdrop: FrameInput,
+        transition: TransitionSpec,
+        reply: SyncSender<std::result::Result<(), String>>,
+    },
     ApplyFrame {
         frame: FrameInput,
         transition: TransitionSpec,
@@ -118,6 +126,7 @@ pub enum RenderCommand {
         targets: LayerTargets,
     },
     SetBackdropEnabled(bool),
+    SetOverviewOpen(bool),
     UpdateSettings {
         parallax: ParallaxSettings,
         kawase: KawaseSettings,
@@ -200,10 +209,12 @@ struct ActiveState {
     parallax: ParallaxSettings,
     kawase: KawaseSettings,
     backdrop_enabled: bool,
+    overview_open: bool,
     wallpaper_parallax: bool,
     backdrop_parallax: bool,
     wallpaper_frame: Option<FrameInput>,
     backdrop_frame: Option<FrameInput>,
+    default_progress: f32,
     per_output_progress: HashMap<String, f32>,
 }
 
@@ -213,10 +224,12 @@ impl Default for ActiveState {
             parallax: ParallaxSettings::default(),
             kawase: KawaseSettings::default(),
             backdrop_enabled: true,
+            overview_open: true,
             wallpaper_parallax: true,
             backdrop_parallax: true,
             wallpaper_frame: None,
             backdrop_frame: None,
+            default_progress: 0.5,
             per_output_progress: HashMap::new(),
         }
     }
@@ -242,6 +255,12 @@ struct LayerSurfaceSlot {
     pending_frame_serial: u64,
     acknowledged_serial: u64,
     pipeline: LayerPipeline,
+    layered: bool,
+    layered_blur: Option<DualKawaseBlur>,
+    needs_overview_sync: bool,
+    transition_targets: Option<WallpaperTransitionTargets>,
+    transition_targets_failed: bool,
+    captured_transition: Option<CapturedTransition>,
 }
 
 impl LayerSurfaceSlot {
@@ -256,6 +275,7 @@ impl LayerSurfaceSlot {
         viewporter: Option<&WpViewporter>,
         scale_mgr: Option<&WpFractionalScaleManagerV1>,
         initial_integer_scale: i32,
+        layered: bool,
     ) -> Self {
         let wl_surface = compositor.create_surface(qh);
         if let Ok(region) = Region::new(compositor) {
@@ -272,11 +292,18 @@ impl LayerSurfaceSlot {
             wl_surface.set_buffer_scale(initial_integer_scale.max(1));
         }
 
+        // The standalone experiment sits above an existing background while
+        // remaining underneath normal windows and leaving input untouched.
+        let (stack, namespace) = if layered {
+            (Layer::Bottom, "bgpicker:layered")
+        } else {
+            (Layer::Background, role.namespace())
+        };
         let layer = layer_shell.create_layer_surface(
             qh,
             wl_surface,
-            Layer::Background,
-            Some(role.namespace()),
+            stack,
+            Some(namespace),
             Some(output),
         );
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
@@ -306,12 +333,48 @@ impl LayerSurfaceSlot {
             pending_frame_serial: 0,
             acknowledged_serial: 0,
             pipeline: LayerPipeline::new(role, initial_parallax),
+            layered,
+            layered_blur: None,
+            needs_overview_sync: false,
+            transition_targets: None,
+            transition_targets_failed: false,
+            captured_transition: None,
         }
+    }
+
+    fn clear_layered_blur(&mut self, gl: &glow::Context) {
+        if let Some(mut blur) = self.layered_blur.take() {
+            blur.destroy(gl);
+        }
+    }
+
+    fn clear_transition_targets(&mut self, gl: &glow::Context) {
+        if let Some(targets) = self.transition_targets.take() {
+            targets.destroy(gl);
+        }
+        self.transition_targets_failed = false;
+    }
+
+    fn clear_captured_transition(&mut self, gl: &glow::Context) {
+        if let Some(transition) = self.captured_transition.take() {
+            transition.targets.destroy(gl);
+        }
+    }
+
+    fn captured_transition_finished(&self, now: Instant) -> bool {
+        self.captured_transition.as_ref().is_some_and(|transition| {
+            transition.timing.finished(now)
+                || transition.targets.size() != (self.pixel_width, self.pixel_height)
+        })
+    }
+
+    fn has_media(&self) -> bool {
+        self.layered || self.pipeline.is_presented()
     }
 
     fn sync_opaque_region(&mut self, compositor: &CompositorState) {
         let desired = (self.pipeline.role == LayerRole::Wallpaper
-            && self.pipeline.is_presented()
+            && self.has_media()
             && self.logical_width > 0
             && self.logical_height > 0)
             .then_some((self.logical_width, self.logical_height));
@@ -359,7 +422,7 @@ impl LayerSurfaceSlot {
                 wl_egl.resize(pw as i32, ph as i32, 0, 0);
                 self.pixel_width = pw;
                 self.pixel_height = ph;
-                if self.pipeline.is_presented() || self.committed_serial > 0 {
+                if self.has_media() || self.committed_serial > 0 {
                     self.pipeline.mark_dirty();
                 }
             }
@@ -375,22 +438,31 @@ impl LayerSurfaceSlot {
             self.egl_surface = Some(egl_surf);
             self.pixel_width = pw;
             self.pixel_height = ph;
-            if self.pipeline.is_presented() || self.committed_serial > 0 {
+            if self.has_media() || self.committed_serial > 0 {
                 self.pipeline.mark_dirty();
             }
         }
         Ok(())
     }
 
-    fn snapshot(&self) -> SurfaceSnapshot {
+    fn snapshot(&self, layered_progress: Option<f32>, now: Instant) -> SurfaceSnapshot {
+        let progress = self
+            .captured_transition
+            .as_ref()
+            .map(|transition| transition.timing.progress(now))
+            .or(layered_progress);
         SurfaceSnapshot {
             role: self.pipeline.role,
             logical_size: (self.logical_width, self.logical_height),
             pixel_size: (self.pixel_width, self.pixel_height),
             scale_120: self.scale_120,
-            presented: self.pipeline.is_presented(),
-            transition_active: self.pipeline.is_transition_active(),
-            transition_progress: self.pipeline.transition_progress(),
+            presented: if self.layered {
+                self.egl_surface.is_some() && self.media_committed_serial > 0
+            } else {
+                self.pipeline.is_presented()
+            },
+            transition_active: progress.is_some() || self.pipeline.is_transition_active(),
+            transition_progress: progress.unwrap_or_else(|| self.pipeline.transition_progress()),
             animated_progress: self.pipeline.animated_progress(),
             mode_blend: self.pipeline.mode_blend(),
         }
@@ -399,6 +471,9 @@ impl LayerSurfaceSlot {
     fn destroy(&mut self, egl: &EglContext) {
         let _ = egl.make_fallback_current();
         self.pipeline.release_all(&egl.gl);
+        self.clear_layered_blur(&egl.gl);
+        self.clear_transition_targets(&egl.gl);
+        self.clear_captured_transition(&egl.gl);
         if let Some(surf) = self.egl_surface.take() {
             egl.destroy_surface(surf);
         }
@@ -422,11 +497,14 @@ struct OutputSurfaceSet {
 }
 
 impl OutputSurfaceSet {
-    fn snapshot(&self) -> OutputSnapshot {
+    fn snapshot(&self, layered_progress: Option<f32>, now: Instant) -> OutputSnapshot {
         OutputSnapshot {
             name: self.name.clone(),
-            wallpaper: self.wallpaper.snapshot(),
-            backdrop: self.backdrop.as_ref().map(LayerSurfaceSlot::snapshot),
+            wallpaper: self.wallpaper.snapshot(layered_progress, now),
+            backdrop: self
+                .backdrop
+                .as_ref()
+                .map(|b| b.snapshot(layered_progress.filter(|_| b.layered), now)),
         }
     }
 
@@ -435,6 +513,58 @@ impl OutputSurfaceSet {
             b.destroy(egl);
         }
         self.wallpaper.destroy(egl);
+    }
+}
+
+struct LayeredTransition {
+    from: LayeredScene,
+    timing: TransitionTiming,
+}
+
+// Flat media and layered scenes use different pipelines, so preserve the outgoing
+// viewport as a texture while the incoming pipeline keeps rendering live.
+struct CapturedTransition {
+    targets: WallpaperTransitionTargets,
+    timing: TransitionTiming,
+}
+
+#[derive(Clone, Copy)]
+struct TransitionTiming {
+    spec: TransitionSpec,
+    started: Instant,
+}
+
+impl TransitionTiming {
+    fn new(spec: TransitionSpec, started: Instant) -> Option<Self> {
+        let spec = spec.clamped();
+        (spec.effect != TransitionEffect::None && spec.duration_ms > 0)
+            .then_some(Self { spec, started })
+    }
+
+    fn finished(self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started)
+            >= Duration::from_millis(u64::from(self.spec.duration_ms))
+    }
+
+    fn progress(self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started).as_secs_f32();
+        let duration = self.spec.duration_ms as f32 / 1000.0;
+        ease_transition_bezier((elapsed / duration).min(1.0))
+    }
+}
+
+struct LayeredWallpaper {
+    scene: LayeredScene,
+    output: Option<String>,
+    transition: Option<LayeredTransition>,
+}
+
+impl LayeredWallpaper {
+    fn destroy(self, gl: &glow::Context) {
+        self.scene.destroy(gl);
+        if let Some(transition) = self.transition {
+            transition.from.destroy(gl);
+        }
     }
 }
 
@@ -448,6 +578,8 @@ struct WaylandApp {
 
     outputs: Vec<OutputSurfaceSet>,
     programs: ShaderPrograms,
+    layered: Option<LayeredWallpaper>,
+    standalone_layered: bool,
     egl: EglContext,
     // Keep a Connection handle last so wl_display outlives all EGL/Wayland surfaces & EglContext.
     _conn: Connection,
@@ -462,7 +594,17 @@ struct WaylandApp {
 impl WaylandApp {
     fn sync_snapshots(&self) {
         if let Ok(mut guard) = self.snapshots.lock() {
-            *guard = self.outputs.iter().map(OutputSurfaceSet::snapshot).collect();
+            let now = Instant::now();
+            let layered_progress = self
+                .layered
+                .as_ref()
+                .and_then(|layered| layered.transition.as_ref())
+                .map(|transition| transition.timing.progress(now));
+            *guard = self
+                .outputs
+                .iter()
+                .map(|out| out.snapshot(layered_progress, now))
+                .collect();
         }
     }
 
@@ -470,12 +612,12 @@ impl WaylandApp {
         !self.outputs.is_empty()
             && self.outputs.iter().all(|out| {
                 let wp_ok = out.wallpaper.configured
-                    && out.wallpaper.pipeline.is_presented()
+                    && out.wallpaper.has_media()
                     && out.wallpaper.media_committed_serial > 0
                     && out.wallpaper.acknowledged_serial >= out.wallpaper.media_committed_serial;
                 let bg_ok = out.backdrop.as_ref().is_none_or(|b| {
                     !b.configured
-                        || !b.pipeline.is_presented()
+                        || !b.has_media()
                         || (b.media_committed_serial > 0
                             && b.acknowledged_serial >= b.media_committed_serial)
                 });
@@ -509,6 +651,14 @@ impl WaylandApp {
             return;
         };
         let name = info.name.unwrap_or_else(|| format!("output-{}", info.id));
+        if self
+            .layered
+            .as_ref()
+            .and_then(|layered| layered.output.as_ref())
+            .is_some_and(|selected| selected != &name)
+        {
+            return;
+        }
         let fallback_logical_size = info
             .logical_size
             .map(|(w, h)| (w.max(1) as u32, h.max(1) as u32))
@@ -527,6 +677,7 @@ impl WaylandApp {
                 self.viewporter.as_ref(),
                 self.fractional_scale_mgr.as_ref(),
                 integer_scale,
+                false,
             ))
         } else {
             None
@@ -542,14 +693,27 @@ impl WaylandApp {
             self.viewporter.as_ref(),
             self.fractional_scale_mgr.as_ref(),
             integer_scale,
+            self.standalone_layered,
         );
+        wallpaper.layered = self.layered.is_some();
+        if let Some(ref mut b) = backdrop
+            && self.layered.is_some()
+            && !self.standalone_layered
+        {
+            b.layered = true;
+            b.pipeline.mark_dirty();
+        }
 
         let _ = self.egl.make_fallback_current();
-        if let Some(progress) = self.active.per_output_progress.get(&name).copied() {
-            wallpaper.pipeline.set_progress(progress, 0);
-            if let Some(ref mut b) = backdrop {
-                b.pipeline.set_progress(progress, 0);
-            }
+        let progress = self
+            .active
+            .per_output_progress
+            .get(&name)
+            .copied()
+            .unwrap_or(self.active.default_progress);
+        wallpaper.pipeline.set_progress(progress, 0);
+        if let Some(ref mut b) = backdrop {
+            b.pipeline.set_progress(progress, 0);
         }
         if let Some(ref frame) = self.active.wallpaper_frame {
             let _ = wallpaper.pipeline.apply_frame(
@@ -626,6 +790,162 @@ impl WaylandApp {
         }
     }
 
+    fn apply_layered(
+        &mut self,
+        spec: &LayeredSceneSpec,
+        backdrop: FrameInput,
+        transition_spec: TransitionSpec,
+    ) -> Result<()> {
+        if self.standalone_layered {
+            return Err(GfxError::InvalidFrame(
+                "standalone scene is fixed at launch".into(),
+            ));
+        }
+        let gl = &self.egl.gl;
+        let scene = LayeredScene::load(gl, self.egl.is_gles, spec)?;
+        let started = Instant::now();
+        let timing = TransitionTiming::new(transition_spec, started);
+        let capture = self.layered.is_none()
+            || self.outputs.iter().any(|out| {
+                out.wallpaper.captured_transition.is_some()
+                    || out
+                        .backdrop
+                        .as_ref()
+                        .is_some_and(|b| b.captured_transition.is_some())
+            });
+        let captured = capture && self.capture_surfaces(timing);
+        let transition = self.layered.take().and_then(|previous| {
+            if let Some(older) = previous.transition {
+                older.from.destroy(&self.egl.gl);
+            }
+            if !captured && let Some(timing) = timing {
+                Some(LayeredTransition {
+                    from: previous.scene,
+                    timing,
+                })
+            } else {
+                previous.scene.destroy(&self.egl.gl);
+                None
+            }
+        });
+        let transition_active = captured || transition.is_some();
+        let gl = &self.egl.gl;
+        self.layered = Some(LayeredWallpaper {
+            scene,
+            output: None,
+            transition,
+        });
+        self.last_tick = started;
+        self.active.wallpaper_frame = None;
+        self.active.backdrop_frame = Some(backdrop);
+        self.active.wallpaper_parallax = true;
+        let bg_parallax = self.active.backdrop_parallax;
+        for out in &mut self.outputs {
+            out.wallpaper.layered = true;
+            if !transition_active || out.wallpaper.transition_targets_failed {
+                out.wallpaper.clear_transition_targets(gl);
+            }
+            out.wallpaper.pipeline.release_all(gl);
+            out.wallpaper.pipeline.set_mode(true, 0);
+            if let Some(slot) = &mut out.backdrop {
+                slot.layered = true;
+                slot.needs_overview_sync = false;
+                if !transition_active || slot.transition_targets_failed {
+                    slot.clear_transition_targets(gl);
+                }
+                slot.pipeline.release_all(gl);
+                slot.pipeline.set_mode(bg_parallax, 0);
+            }
+        }
+        Ok(())
+    }
+
+    fn capture_slot(
+        gl: &glow::Context,
+        programs: &ShaderPrograms,
+        slot: &mut LayerSurfaceSlot,
+        layered: Option<&LayeredWallpaper>,
+        zoom: f32,
+        kawase: KawaseSettings,
+        timing: Option<TransitionTiming>,
+    ) -> bool {
+        let next = timing
+            .filter(|_| slot.configured && slot.has_media() && slot.media_committed_serial > 0)
+            .and_then(|timing| {
+                match capture_wallpaper(gl, programs, slot, layered, zoom, kawase, timing.started) {
+                    Ok(targets) => Some(CapturedTransition { targets, timing }),
+                    Err(err) => {
+                        warn!("bgpicker-gfx could not capture outgoing surface: {err}");
+                        None
+                    }
+                }
+            });
+        slot.clear_captured_transition(gl);
+        slot.captured_transition = next;
+        slot.captured_transition.is_some()
+    }
+
+    fn capture_surfaces(&mut self, timing: Option<TransitionTiming>) -> bool {
+        let gl = &self.egl.gl;
+        let mut captured = false;
+        for out in &mut self.outputs {
+            captured |= Self::capture_slot(
+                gl,
+                &self.programs,
+                &mut out.wallpaper,
+                self.layered.as_ref(),
+                self.active.parallax.zoom,
+                self.active.kawase,
+                timing,
+            );
+            if let Some(ref mut b) = out.backdrop {
+                captured |= Self::capture_slot(
+                    gl,
+                    &self.programs,
+                    b,
+                    self.layered.as_ref(),
+                    self.active.parallax.zoom,
+                    self.active.kawase,
+                    timing,
+                );
+            }
+        }
+        captured
+    }
+
+    fn on_flat_wallpaper_applied(&mut self, transition: TransitionSpec, now: Instant) {
+        let timing = TransitionTiming::new(transition, now);
+        if !self.standalone_layered && self.layered.is_some() {
+            self.capture_surfaces(timing);
+            self.clear_managed_layered();
+        } else if timing.is_none() {
+            for out in &mut self.outputs {
+                out.wallpaper.clear_captured_transition(&self.egl.gl);
+                if let Some(ref mut b) = out.backdrop {
+                    b.clear_captured_transition(&self.egl.gl);
+                }
+            }
+        }
+    }
+
+    fn clear_managed_layered(&mut self) {
+        if !self.standalone_layered
+            && let Some(previous) = self.layered.take()
+        {
+            previous.destroy(&self.egl.gl);
+            for out in &mut self.outputs {
+                out.wallpaper.layered = false;
+                out.wallpaper.clear_transition_targets(&self.egl.gl);
+                if let Some(ref mut b) = out.backdrop {
+                    b.layered = false;
+                    b.needs_overview_sync = false;
+                    b.clear_layered_blur(&self.egl.gl);
+                    b.clear_transition_targets(&self.egl.gl);
+                }
+            }
+        }
+    }
+
     fn handle_command(&mut self, qh: &QueueHandle<Self>, cmd: RenderCommand) {
         let _ = self.egl.make_fallback_current();
         let now = Instant::now();
@@ -639,6 +959,17 @@ impl WaylandApp {
             self.last_tick = now;
         }
         match cmd {
+            RenderCommand::ApplyLayered {
+                spec,
+                backdrop,
+                transition,
+                reply,
+            } => {
+                let result = self
+                    .apply_layered(&spec, backdrop, transition)
+                    .map_err(|e| e.to_string());
+                let _ = reply.send(result);
+            }
             RenderCommand::ApplyFrame {
                 frame,
                 transition,
@@ -657,15 +988,20 @@ impl WaylandApp {
                         self.active.backdrop_parallax = p;
                     }
                 }
+                let mut wallpaper_applied = false;
                 for out in &mut self.outputs {
                     if targets.includes_wallpaper() {
-                        let _ = out.wallpaper.pipeline.apply_frame_with_mode(
-                            &self.egl.gl,
-                            &frame,
-                            transition,
-                            modes.wallpaper_parallax,
-                            self.egl.bgra_ext_supported,
-                        );
+                        wallpaper_applied |= out
+                            .wallpaper
+                            .pipeline
+                            .apply_frame_with_mode(
+                                &self.egl.gl,
+                                &frame,
+                                transition,
+                                modes.wallpaper_parallax,
+                                self.egl.bgra_ext_supported,
+                            )
+                            .is_ok();
                     }
                     if targets.includes_backdrop()
                         && let Some(ref mut b) = out.backdrop
@@ -678,6 +1014,9 @@ impl WaylandApp {
                             self.egl.bgra_ext_supported,
                         );
                     }
+                }
+                if wallpaper_applied || (targets.includes_wallpaper() && self.outputs.is_empty()) {
+                    self.on_flat_wallpaper_applied(transition, now);
                 }
             }
             RenderCommand::StageFrame { frame, targets } => {
@@ -721,9 +1060,10 @@ impl WaylandApp {
                 {
                     self.active.backdrop_parallax = p;
                 }
+                let mut wallpaper_committed = false;
                 for out in &mut self.outputs {
                     if targets.includes_wallpaper() {
-                        out.wallpaper.pipeline.commit_staged_with_mode(
+                        wallpaper_committed |= out.wallpaper.pipeline.commit_staged_with_mode(
                             &self.egl.gl,
                             transition,
                             modes.wallpaper_parallax,
@@ -738,6 +1078,9 @@ impl WaylandApp {
                             modes.backdrop_parallax,
                         );
                     }
+                }
+                if wallpaper_committed {
+                    self.on_flat_wallpaper_applied(transition, now);
                 }
             }
             RenderCommand::CancelStaged { targets } => {
@@ -756,6 +1099,9 @@ impl WaylandApp {
                 frame,
                 sync_backdrop,
             } => {
+                if self.layered.is_some() {
+                    return;
+                }
                 self.active.wallpaper_frame = Some(frame.clone());
                 if sync_backdrop {
                     self.active.backdrop_frame = Some(frame.clone());
@@ -786,15 +1132,29 @@ impl WaylandApp {
                 if let Some(ref name) = output {
                     self.active.per_output_progress.insert(name.clone(), progress);
                 } else {
-                    for out in &self.outputs {
-                        self.active.per_output_progress.insert(out.name.clone(), progress);
-                    }
+                    self.active.default_progress = progress;
+                    self.active.per_output_progress.clear();
                 }
                 for out in &mut self.outputs {
                     if output.as_ref().is_none_or(|n| n == &out.name) {
                         out.wallpaper.pipeline.set_progress(progress, dur);
                         if let Some(ref mut b) = out.backdrop {
-                            b.pipeline.set_progress(progress, dur);
+                            if b.layered {
+                                let tracks_progress =
+                                    self.active.backdrop_parallax || b.pipeline.mode_blend() > 0.001;
+                                if !tracks_progress {
+                                    b.pipeline.set_progress(progress, 0);
+                                    b.pipeline.mark_clean();
+                                } else if !self.active.overview_open {
+                                    b.pipeline.set_progress(progress, 0);
+                                    b.pipeline.mark_clean();
+                                    b.needs_overview_sync = true;
+                                } else {
+                                    b.pipeline.set_progress(progress, dur);
+                                }
+                            } else {
+                                b.pipeline.set_progress(progress, dur);
+                            }
                         }
                     }
                 }
@@ -838,11 +1198,18 @@ impl WaylandApp {
                                     self.viewporter.as_ref(),
                                     self.fractional_scale_mgr.as_ref(),
                                     out.integer_scale,
+                                    self.layered.is_some() && !self.standalone_layered,
                                 );
-                                if let Some(p) = self.active.per_output_progress.get(&out.name).copied() {
-                                    slot.pipeline.set_progress(p, 0);
-                                }
-                                if let Some(ref frame) = self.active.backdrop_frame {
+                                let progress = self
+                                    .active
+                                    .per_output_progress
+                                    .get(&out.name)
+                                    .copied()
+                                    .unwrap_or(self.active.default_progress);
+                                slot.pipeline.set_progress(progress, 0);
+                                if slot.layered {
+                                    slot.pipeline.mark_dirty();
+                                } else if let Some(ref frame) = self.active.backdrop_frame {
                                     let _ = slot.pipeline.apply_frame(
                                         &self.egl.gl,
                                         frame,
@@ -862,6 +1229,18 @@ impl WaylandApp {
                     }
                 }
             }
+            RenderCommand::SetOverviewOpen(open) => {
+                self.active.overview_open = open;
+                if open {
+                    for out in &mut self.outputs {
+                        if let Some(ref mut b) = out.backdrop
+                            && std::mem::take(&mut b.needs_overview_sync)
+                        {
+                            b.pipeline.mark_dirty();
+                        }
+                    }
+                }
+            }
             RenderCommand::UpdateSettings { parallax, kawase } => {
                 self.active.parallax = parallax.clamped();
                 self.active.kawase = kawase;
@@ -876,8 +1255,10 @@ impl WaylandApp {
                 self.present_waiters.push(reply);
             }
             RenderCommand::TrimIdle => {
-                self.active.wallpaper_frame = None;
-                self.active.backdrop_frame = None;
+                if self.layered.is_none() {
+                    self.active.wallpaper_frame = None;
+                    self.active.backdrop_frame = None;
+                }
                 for out in &mut self.outputs {
                     out.wallpaper.pipeline.trim_idle(&self.egl.gl);
                     if let Some(ref mut b) = out.backdrop {
@@ -886,11 +1267,15 @@ impl WaylandApp {
                 }
             }
             RenderCommand::Clear => {
+                self.clear_managed_layered();
                 self.active.wallpaper_frame = None;
                 self.active.backdrop_frame = None;
                 for out in &mut self.outputs {
+                    out.wallpaper.clear_captured_transition(&self.egl.gl);
                     out.wallpaper.pipeline.release_all(&self.egl.gl);
                     if let Some(ref mut b) = out.backdrop {
+                        b.clear_captured_transition(&self.egl.gl);
+                        b.clear_layered_blur(&self.egl.gl);
                         b.pipeline.release_all(&self.egl.gl);
                     }
                 }
@@ -910,10 +1295,34 @@ impl WaylandApp {
         let dt_s = now.saturating_duration_since(self.last_tick).as_secs_f32();
         self.last_tick = now;
 
+        if let Some(layered) = &mut self.layered
+            && layered
+                .transition
+                .as_ref()
+                .is_some_and(|transition| transition.timing.finished(now))
+            && let Some(transition) = layered.transition.take()
+        {
+            let _ = self.egl.make_fallback_current();
+            transition.from.destroy(&self.egl.gl);
+            for out in &mut self.outputs {
+                out.wallpaper.clear_transition_targets(&self.egl.gl);
+                out.wallpaper.pipeline.mark_dirty();
+                if let Some(ref mut b) = out.backdrop {
+                    b.clear_transition_targets(&self.egl.gl);
+                    b.pipeline.mark_dirty();
+                }
+            }
+        }
+
         let zoom = self.active.parallax.zoom;
         let kawase = self.active.kawase;
 
         for out in &mut self.outputs {
+            if out.wallpaper.captured_transition_finished(now) {
+                let _ = self.egl.make_fallback_current();
+                out.wallpaper.clear_captured_transition(&self.egl.gl);
+                out.wallpaper.pipeline.mark_dirty();
+            }
             let awaiting_first_media =
                 self.startup_splash.is_some() && out.wallpaper.media_committed_serial == 0;
             render_slot(
@@ -922,6 +1331,7 @@ impl WaylandApp {
                 &self.compositor_state,
                 qh,
                 &mut out.wallpaper,
+                self.layered.as_ref(),
                 dt_s,
                 zoom,
                 kawase,
@@ -931,12 +1341,18 @@ impl WaylandApp {
                 trace_startup("egl_media_commit", format_args!("output={}", out.name));
             }
             if let Some(ref mut b) = out.backdrop {
+                if b.captured_transition_finished(now) {
+                    let _ = self.egl.make_fallback_current();
+                    b.clear_captured_transition(&self.egl.gl);
+                    b.pipeline.mark_dirty();
+                }
                 render_slot(
                     &self.egl,
                     &self.programs,
                     &self.compositor_state,
                     qh,
                     b,
+                    self.layered.as_ref().filter(|_| b.layered),
                     dt_s,
                     zoom,
                     kawase,
@@ -950,13 +1366,17 @@ impl WaylandApp {
     }
 
     fn any_animating(&self) -> bool {
-        self.outputs.iter().any(|out| {
-            out.wallpaper.pipeline.is_animating()
-                || out
-                    .backdrop
-                    .as_ref()
-                    .is_some_and(|b| b.pipeline.is_animating())
-        })
+        self.layered
+            .as_ref()
+            .is_some_and(|layered| layered.transition.is_some())
+            || self.outputs.iter().any(|out| {
+                out.wallpaper.captured_transition.is_some()
+                    || out.wallpaper.pipeline.is_animating()
+                    || out
+                        .backdrop
+                        .as_ref()
+                        .is_some_and(|b| b.captured_transition.is_some() || b.pipeline.is_animating())
+            })
     }
 }
 
@@ -967,15 +1387,17 @@ fn render_slot(
     compositor: &CompositorState,
     qh: &QueueHandle<WaylandApp>,
     slot: &mut LayerSurfaceSlot,
+    layered: Option<&LayeredWallpaper>,
     dt_s: f32,
     zoom: f32,
     kawase: KawaseSettings,
     now: Instant,
 ) {
     let should_draw = slot.pipeline.tick(&egl.gl, dt_s);
-    if !should_draw
+    let transition = layered.and_then(|layered| layered.transition.as_ref());
+    if (!should_draw && transition.is_none() && slot.captured_transition.is_none())
         || !slot.configured
-        || (!slot.pipeline.is_presented() && slot.committed_serial == 0)
+        || (!slot.has_media() && slot.committed_serial == 0)
         || slot.is_waiting_for_frame(now)
     {
         return;
@@ -989,10 +1411,7 @@ fn render_slot(
 
     let w = slot.pixel_width;
     let h = slot.pixel_height;
-    if let Err(err) = slot
-        .pipeline
-        .render(&egl.gl, programs, None, w, h, zoom, kawase)
-    {
+    if let Err(err) = draw_slot(&egl.gl, programs, None, slot, layered, zoom, kawase, now) {
         warn!("bgpicker-gfx render error: {err}");
         return;
     }
@@ -1014,11 +1433,167 @@ fn render_slot(
         warn!("bgpicker-gfx eglSwapBuffers error: {err}");
     } else {
         slot.committed_serial = next_serial;
-        slot.media_committed_serial = if slot.pipeline.is_presented() {
-            next_serial
+        slot.media_committed_serial = if slot.has_media() { next_serial } else { 0 };
+    }
+}
+
+fn capture_wallpaper(
+    gl: &glow::Context,
+    programs: &ShaderPrograms,
+    slot: &mut LayerSurfaceSlot,
+    layered: Option<&LayeredWallpaper>,
+    zoom: f32,
+    kawase: KawaseSettings,
+    now: Instant,
+) -> Result<WallpaperTransitionTargets> {
+    let targets = WallpaperTransitionTargets::new(gl, (slot.pixel_width, slot.pixel_height))?;
+    if let Err(err) = draw_slot(
+        gl,
+        programs,
+        Some(targets.framebuffer(0)),
+        slot,
+        layered,
+        zoom,
+        kawase,
+        now,
+    ) {
+        targets.destroy(gl);
+        return Err(err);
+    }
+    Ok(targets)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_slot(
+    gl: &glow::Context,
+    programs: &ShaderPrograms,
+    framebuffer: Option<glow::Framebuffer>,
+    slot: &mut LayerSurfaceSlot,
+    layered: Option<&LayeredWallpaper>,
+    zoom: f32,
+    kawase: KawaseSettings,
+    now: Instant,
+) -> Result<()> {
+    let size = (slot.pixel_width, slot.pixel_height);
+    let captured = slot
+        .captured_transition
+        .as_ref()
+        .filter(|transition| transition.targets.size() == size);
+    let target = captured
+        .map(|transition| transition.targets.framebuffer(1))
+        .or(framebuffer);
+    draw_slot_media(gl, programs, target, slot, layered, zoom, kawase, now)?;
+    if let Some(transition) = &slot.captured_transition
+        && transition.targets.size() == size
+    {
+        transition.targets.compose(
+            gl,
+            programs,
+            framebuffer,
+            transition.timing.spec,
+            transition.timing.progress(now),
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_layered_composite(
+    gl: &glow::Context,
+    programs: &ShaderPrograms,
+    target: Option<glow::Framebuffer>,
+    size: (u32, u32),
+    transition_targets: &mut Option<WallpaperTransitionTargets>,
+    transition_targets_failed: &mut bool,
+    layered: &LayeredWallpaper,
+    parallax: f32,
+    now: Instant,
+) {
+    if let Some(transition) = layered.transition.as_ref()
+        && !*transition_targets_failed
+    {
+        if transition_targets
+            .as_ref()
+            .is_none_or(|targets| targets.size() != size)
+        {
+            if let Some(targets) = transition_targets.take() {
+                targets.destroy(gl);
+            }
+            match WallpaperTransitionTargets::new(gl, size) {
+                Ok(targets) => *transition_targets = Some(targets),
+                Err(err) => {
+                    warn!("bgpicker-gfx layered transition buffers: {err}");
+                    *transition_targets_failed = true;
+                }
+            }
+        }
+        if let Some(targets) = transition_targets.as_ref() {
+            targets.draw(
+                gl,
+                programs,
+                target,
+                [&transition.from, &layered.scene],
+                parallax,
+                transition.timing.spec,
+                transition.timing.progress(now),
+            );
+            return;
+        }
+    }
+    layered.scene.draw(gl, target, size, parallax);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_slot_media(
+    gl: &glow::Context,
+    programs: &ShaderPrograms,
+    target: Option<glow::Framebuffer>,
+    slot: &mut LayerSurfaceSlot,
+    layered: Option<&LayeredWallpaper>,
+    zoom: f32,
+    kawase: KawaseSettings,
+    now: Instant,
+) -> Result<()> {
+    let size = (slot.pixel_width, slot.pixel_height);
+    if let Some(layered) = layered {
+        if slot.pipeline.role == LayerRole::Backdrop {
+            let parallax =
+                0.5 + (slot.pipeline.animated_progress() - 0.5) * slot.pipeline.mode_blend();
+            let blur = slot.layered_blur.get_or_insert_with(DualKawaseBlur::new);
+            let targets = &mut slot.transition_targets;
+            let targets_failed = &mut slot.transition_targets_failed;
+            blur.render(gl, programs, target, size.0, size.1, 1.0, kawase, |s0, w, h| {
+                draw_layered_composite(
+                    gl,
+                    programs,
+                    s0,
+                    (w, h),
+                    targets,
+                    targets_failed,
+                    layered,
+                    parallax,
+                    now,
+                );
+            })?;
         } else {
-            0
-        };
+            let parallax = slot.pipeline.animated_progress();
+            draw_layered_composite(
+                gl,
+                programs,
+                target,
+                size,
+                &mut slot.transition_targets,
+                &mut slot.transition_targets_failed,
+                layered,
+                parallax,
+                now,
+            );
+        }
+        slot.pipeline.mark_clean();
+        Ok(())
+    } else {
+        slot.pipeline
+            .render(gl, programs, target, size.0, size.1, zoom, kawase)
     }
 }
 
@@ -1030,6 +1605,9 @@ impl Drop for WaylandApp {
         let _ = self.egl.make_fallback_current();
         for mut out in self.outputs.drain(..) {
             out.destroy(&self.egl);
+        }
+        if let Some(layered) = self.layered.take() {
+            layered.destroy(&self.egl.gl);
         }
         self.programs.destroy(&self.egl.gl);
     }
@@ -1285,6 +1863,19 @@ impl WaylandRenderer {
         backdrop_enabled: bool,
         splash: Option<StartupSplashSpec>,
     ) -> Result<Self> {
+        Self::connect_impl(backdrop_enabled, splash, None)
+    }
+
+    /// Opens an independent wallpaper surface for a command-line layered scene.
+    pub fn connect_layered(spec: &LayeredSceneSpec, output: Option<String>) -> Result<Self> {
+        Self::connect_impl(false, None, Some((spec, output)))
+    }
+
+    fn connect_impl(
+        backdrop_enabled: bool,
+        splash: Option<StartupSplashSpec>,
+        layered: Option<(&LayeredSceneSpec, Option<String>)>,
+    ) -> Result<Self> {
         let trace = splash.is_some();
         if trace {
             trace_startup("wayland_connect", "");
@@ -1322,6 +1913,17 @@ impl WaylandRenderer {
             trace_startup("shaders_start", "");
         }
         let programs = ShaderPrograms::compile(&egl.gl, egl.is_gles)?;
+        let standalone_layered = layered.is_some();
+        let layered = match layered {
+            Some((spec, output)) => match LayeredScene::load(&egl.gl, egl.is_gles, spec) {
+                Ok(scene) => Some(LayeredWallpaper { scene, output, transition: None }),
+                Err(err) => {
+                    programs.destroy(&egl.gl);
+                    return Err(err);
+                }
+            },
+            None => None,
+        };
         if trace {
             trace_startup("shaders_ready", "");
         }
@@ -1346,6 +1948,8 @@ impl WaylandRenderer {
             fractional_scale_mgr,
             outputs: Vec::new(),
             programs,
+            layered,
+            standalone_layered,
             egl,
             _conn: conn.clone(),
             active,

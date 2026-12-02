@@ -9,7 +9,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 use_qs_picker() {
-    [[ "${BGPICKER_USE_QS:-}" == "1" ]]
+    [[ "${BGPICKER_USE_QS:-}" == "1" ]] &&
+        [[ "$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/bgpicker/engine" 2>/dev/null || true)" != layered ]]
 }
 
 resolve_bgpickerctl() {
@@ -83,8 +84,19 @@ send_ipc() {
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    if [[ "${1:-}" == "layered" ]]; then
+        shift
+        layered_bin="${BGPICKER_LAYERED:-$SCRIPT_DIR/target/release/bgpicker-layered}"
+        if [[ -z "${BGPICKER_LAYERED:-}" && ! -x "$layered_bin" ]]; then
+            cargo build --release --manifest-path "$SCRIPT_DIR/Cargo.toml" -p bgpicker-gfx --bin bgpicker-layered
+        fi
+        exec "$layered_bin" "$@"
+    fi
     CTL="$(resolve_bgpickerctl "$SCRIPT_DIR")"
     case "${1:-toggle}" in
+        apply-layered)
+            exec "$CTL" "$@"
+            ;;
         engine)
             shift
             exec "$SCRIPT_DIR/wallpaper_engine.sh" "${1:-status}" "${@:2}"
@@ -223,7 +235,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
             exec "$CTL" clear-cache "$@"
             ;;
         *)
-            echo "Usage: $0 {start|stop|toggle|open|close|next|prev|mode [awww|parallax|toggle]|backdrop-parallax [on|off|toggle]|startup-placeholder [on|off|toggle]|placeholder-cache [on|off|toggle]|transition [type]|engine [status|simple|full|video|toggle|startup]|video [status|normal|parallax [file]|next]|clear-cache [--deep] [--picker] [--disk] [--all]}" >&2
+            echo "Usage: $0 {start|stop|toggle|open|close|next|prev|mode [awww|parallax|toggle]|backdrop-parallax [on|off|toggle]|startup-placeholder [on|off|toggle]|placeholder-cache [on|off|toggle]|transition [type]|engine [status|simple|full|video|layered|toggle|startup]|apply-layered <scene>|video [status|normal|parallax [file]|next]|layered [options] <scene>|clear-cache [--deep] [--picker] [--disk] [--all]}" >&2
             exit 1
             ;;
     esac

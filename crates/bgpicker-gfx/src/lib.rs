@@ -14,6 +14,7 @@ pub mod egl;
 pub mod error;
 pub mod frame;
 pub mod layer;
+pub mod layered;
 pub mod math;
 pub mod shaders;
 pub mod splash;

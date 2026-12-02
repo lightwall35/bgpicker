@@ -288,7 +288,7 @@ if $CHECK_ONLY; then
 fi
 
 # 1. Prepare local directories and default settings.
-run_or_dry mkdir -p "$SCRIPT_DIR/wallpapers" "$SCRIPT_DIR/dynamic"
+run_or_dry mkdir -p "$SCRIPT_DIR/wallpapers" "$SCRIPT_DIR/dynamic" "$SCRIPT_DIR/layered"
 CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/bgpicker"
 run_or_dry mkdir -p "$CFG_DIR"
 if [[ -f "$SCRIPT_DIR/settings.example.json" && ! -f "$CFG_DIR/settings.json" ]]; then
@@ -338,6 +338,6 @@ if $START_DAEMON; then
 fi
 
 log "deployment complete!"
-if [[ -z "$(find "$SCRIPT_DIR/wallpapers" "$SCRIPT_DIR/dynamic" -maxdepth 1 -type f ! -name '.gitkeep' 2>/dev/null | head -n 1)" ]]; then
-    log "tip: add images into $SCRIPT_DIR/wallpapers/ or videos into $SCRIPT_DIR/dynamic/, then press Mod+N or run ./bgpicker.sh toggle"
+if [[ -z "$(find "$SCRIPT_DIR/wallpapers" "$SCRIPT_DIR/dynamic" "$SCRIPT_DIR/layered" -mindepth 1 -maxdepth 1 ! -name '.gitkeep' 2>/dev/null | head -n 1)" ]]; then
+    log "tip: add pictures to wallpapers/, videos to dynamic/, or layered scene folders to layered/"
 fi

@@ -727,6 +727,7 @@ fn protocol_ipc_roundtrip_over_unix_socket() {
                     engine: EngineKind::Full,
                     mode: WallpaperMode::Parallax,
                     current_wallpaper: Some(PathBuf::from("/tmp/wall.png")),
+                    current_layered: None,
                     video_mode: VideoMode::Normal,
                     current_video: None,
                     backdrop_parallax: true,

@@ -4,6 +4,7 @@ pub mod actor;
 pub mod ctl;
 pub mod daemon;
 pub mod inotify;
+mod layered;
 pub mod ipc;
 pub mod renderer;
 pub mod video;

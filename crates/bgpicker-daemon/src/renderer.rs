@@ -4,6 +4,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use bgpicker_core::{ParallaxSettings as CoreParallaxSettings, ResolvedTransition};
+use bgpicker_gfx::layered::LayeredSceneSpec;
 use bgpicker_gfx::{
     FrameInput, FrameModeTargets, KawaseSettings, LayerTargets, OutputSnapshot,
     ParallaxSettings as GfxParallaxSettings, RenderCommand, RendererHandle, StartupSplashSpec,
@@ -47,6 +48,11 @@ pub fn to_gfx_transition(t: ResolvedTransition) -> TransitionSpec {
 /// Abstract renderer backend allowing live Wayland+EGL rendering and deterministic headless tests.
 pub trait RendererBackend: Send + Sync {
     fn decode_image(&self, path: &Path, max_texture_size: u32) -> Result<FrameInput, String>;
+    fn apply_layered(
+        &self, _spec: LayeredSceneSpec, _backdrop: FrameInput, _transition: TransitionSpec,
+    ) -> Result<(), String> {
+        Err("renderer does not support layered wallpaper".into())
+    }
     fn apply_frame(
         &self,
         frame: FrameInput,
@@ -72,6 +78,9 @@ pub trait RendererBackend: Send + Sync {
         parallax: GfxParallaxSettings,
         kawase: KawaseSettings,
     ) -> Result<(), String>;
+    fn set_overview_open(&self, _open: bool) -> Result<(), String> {
+        Ok(())
+    }
     fn trim_idle(&self) -> Result<(), String>;
     fn clear(&self) -> Result<(), String>;
     fn wait_presented(&self, _timeout: Duration) {}
@@ -137,6 +146,16 @@ impl RendererBackend for GfxRendererBackend {
         FrameInput::from_image_path(path, max_texture_size).map_err(|e| e.to_string())
     }
 
+    fn apply_layered(
+        &self, spec: LayeredSceneSpec, backdrop: FrameInput, transition: TransitionSpec,
+    ) -> Result<(), String> {
+        let (reply, result) = mpsc::sync_channel(1);
+        self.handle
+            .send(RenderCommand::ApplyLayered { spec, backdrop, transition, reply })
+            .map_err(|e| e.to_string())?;
+        result.recv().map_err(|_| "layered renderer stopped".to_owned())?
+    }
+
     fn apply_frame(
         &self,
         frame: FrameInput,
@@ -200,6 +219,12 @@ impl RendererBackend for GfxRendererBackend {
     ) -> Result<(), String> {
         self.handle
             .send(RenderCommand::UpdateSettings { parallax, kawase })
+            .map_err(|e| e.to_string())
+    }
+
+    fn set_overview_open(&self, open: bool) -> Result<(), String> {
+        self.handle
+            .send(RenderCommand::SetOverviewOpen(open))
             .map_err(|e| e.to_string())
     }
 
