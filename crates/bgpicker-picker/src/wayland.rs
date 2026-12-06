@@ -57,8 +57,13 @@ use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
     wp_fractional_scale_v1::{self, WpFractionalScaleV1},
 };
+use wayland_protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
+};
+use wayland_protocols_wlr::virtual_pointer::v1::client::{
+    zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
+    zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
 };
 
 use crate::ipc::{
@@ -721,6 +726,48 @@ impl OverlaySlot {
     }
 }
 
+const DRAG_WRAP_EDGE_PX: f32 = 2.0;
+const DRAG_WRAP_INSET_PX: f32 = 8.0;
+const DRAG_WRAP_TIMEOUT: Duration = Duration::from_millis(150);
+const VIRTUAL_POINTER_EXTENT: u32 = 65536;
+
+#[derive(Debug, Clone, Copy)]
+struct PendingWarp {
+    from_x: f32,
+    target_x: f32,
+    width: f32,
+    armed_at: Instant,
+}
+
+impl PendingWarp {
+    fn matches_echo(self, x: f32) -> bool {
+        (x - self.from_x).abs() > self.width * 0.4
+            && (x - self.target_x).abs() < self.width * 0.25
+    }
+}
+
+/// Computes wrapped pointer target `(target_x, target_y)` when actively dragging past the
+/// left or right edge of the overlay surface (`left <-> right`), returning `None` otherwise.
+pub fn compute_drag_edge_wrap(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    step_dx: f32,
+) -> Option<(f32, f32)> {
+    if width < 64.0 || height < 1.0 {
+        return None;
+    }
+    let clamped_y = y.clamp(0.0, (height - 1.0).max(0.0));
+    if x <= DRAG_WRAP_EDGE_PX && step_dx <= 0.0 {
+        Some(((width - DRAG_WRAP_INSET_PX).max(DRAG_WRAP_INSET_PX + 1.0), clamped_y))
+    } else if x >= width - DRAG_WRAP_EDGE_PX && step_dx >= 0.0 {
+        Some((DRAG_WRAP_INSET_PX.min(width - DRAG_WRAP_INSET_PX - 1.0), clamped_y))
+    } else {
+        None
+    }
+}
+
 // ── Wayland App State ──────────────────────────────────────────────────────────
 
 struct PickerWaylandApp {
@@ -732,12 +779,19 @@ struct PickerWaylandApp {
     viewporter: Option<WpViewporter>,
     fractional_scale_mgr: Option<WpFractionalScaleManagerV1>,
     cursor_shape_mgr: Option<WpCursorShapeManagerV1>,
+    pointer_warp_mgr: Option<WpPointerWarpV1>,
+    virtual_pointer_mgr: Option<ZwlrVirtualPointerManagerV1>,
 
+    seat: Option<WlSeat>,
+    target_output: Option<WlOutput>,
     keyboard: Option<WlKeyboard>,
     pointer: Option<WlPointer>,
+    virtual_pointer: Option<ZwlrVirtualPointerV1>,
     cursor_shape_device: Option<WpCursorShapeDeviceV1>,
     pointer_enter_serial: Option<u32>,
     last_cursor_shape: Option<wp_cursor_shape_device_v1::Shape>,
+    last_pointer_pos: Option<(f32, f32)>,
+    pending_warp: Option<PendingWarp>,
     modifiers: Modifiers,
 
     overlay: Option<OverlaySlot>,
@@ -778,6 +832,9 @@ impl PickerWaylandApp {
         if let Some(dev) = self.cursor_shape_device.take() {
             dev.destroy();
         }
+        if let Some(vptr) = self.virtual_pointer.take() {
+            vptr.destroy();
+        }
         if let Some(ptr) = self.pointer.take()
             && ptr.version() >= 3
         {
@@ -787,6 +844,12 @@ impl PickerWaylandApp {
             && kbd.version() >= 3
         {
             kbd.release();
+        }
+        if let Some(mgr) = self.virtual_pointer_mgr.take() {
+            mgr.destroy();
+        }
+        if let Some(mgr) = self.pointer_warp_mgr.take() {
+            mgr.destroy();
         }
         let _ = self.conn.flush();
         if let Some(mut guard) = self.socket_guard.take() {
@@ -995,6 +1058,80 @@ impl PickerWaylandApp {
             device.set_shape(serial, shape);
             self.last_cursor_shape = Some(shape);
         }
+    }
+
+    fn ensure_virtual_pointer(&mut self, qh: &QueueHandle<Self>) {
+        if self.virtual_pointer.is_some() {
+            return;
+        }
+        let (Some(mgr), Some(seat)) = (self.virtual_pointer_mgr.as_ref(), self.seat.as_ref())
+        else {
+            return;
+        };
+        let vptr = if mgr.version() >= 2 {
+            mgr.create_virtual_pointer_with_output(Some(seat), self.target_output.as_ref(), qh, ())
+        } else {
+            mgr.create_virtual_pointer(Some(seat), qh, ())
+        };
+        self.virtual_pointer = Some(vptr);
+    }
+
+    fn consume_warp_echo(&mut self, x: f32) -> bool {
+        let Some(mut pending) = self.pending_warp.take() else {
+            return false;
+        };
+        if pending.armed_at.elapsed() >= DRAG_WRAP_TIMEOUT {
+            return false;
+        }
+        if pending.matches_echo(x) {
+            return true;
+        }
+        pending.from_x = x;
+        self.pending_warp = Some(pending);
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn warp_pointer_to(
+        &mut self,
+        time: u32,
+        surface: &WlSurface,
+        from_x: f32,
+        target_x: f32,
+        target_y: f32,
+        width: f32,
+        height: f32,
+    ) -> bool {
+        let warped = if let (Some(mgr), Some(ptr), Some(serial)) = (
+            self.pointer_warp_mgr.as_ref(),
+            self.pointer.as_ref(),
+            self.pointer_enter_serial,
+        ) {
+            mgr.warp_pointer(surface, ptr, f64::from(target_x), f64::from(target_y), serial);
+            true
+        } else if let Some(vptr) = self.virtual_pointer.as_ref() {
+            let nx = ((target_x / width.max(1.0)).clamp(0.0, 1.0)
+                * (VIRTUAL_POINTER_EXTENT as f32))
+                .round() as u32;
+            let ny = ((target_y / height.max(1.0)).clamp(0.0, 1.0)
+                * (VIRTUAL_POINTER_EXTENT as f32))
+                .round() as u32;
+            vptr.motion_absolute(time, nx, ny, VIRTUAL_POINTER_EXTENT, VIRTUAL_POINTER_EXTENT);
+            vptr.frame();
+            true
+        } else {
+            false
+        };
+        if warped {
+            let _ = self.conn.flush();
+            self.pending_warp = Some(PendingWarp {
+                from_x,
+                target_x,
+                width,
+                armed_at: Instant::now(),
+            });
+        }
+        warped
     }
 
     /// Advances `PickerUi` across `dt_s` in `<= 0.25s` chunks (matching `PickerUi::tick`'s clamp)
@@ -1357,6 +1494,8 @@ impl SeatHandler for PickerWaylandApp {
         }
 
         if capability == Capability::Pointer && self.pointer.is_none() {
+            self.seat = Some(seat.clone());
+            self.ensure_virtual_pointer(qh);
             match self.seat_state.get_pointer(qh, &seat) {
                 Ok(ptr) => {
                     if let Some(ref mgr) = self.cursor_shape_mgr {
@@ -1393,6 +1532,11 @@ impl SeatHandler for PickerWaylandApp {
             }
             self.pointer_enter_serial = None;
             self.last_cursor_shape = None;
+            self.last_pointer_pos = None;
+            self.pending_warp = None;
+            if let Some(vptr) = self.virtual_pointer.take() {
+                vptr.destroy();
+            }
         }
     }
 
@@ -1483,8 +1627,13 @@ impl PointerHandler for PickerWaylandApp {
         if self.exiting {
             return;
         }
-        let Some(overlay_surface) = self.overlay.as_ref().map(|s| s.layer.wl_surface().clone())
-        else {
+        let Some((overlay_surface, surface_width, surface_height)) = self.overlay.as_ref().map(|s| {
+            (
+                s.layer.wl_surface().clone(),
+                s.logical_width as f32,
+                s.logical_height as f32,
+            )
+        }) else {
             return;
         };
 
@@ -1508,7 +1657,13 @@ impl PointerHandler for PickerWaylandApp {
                 PointerEventKind::Enter { serial } => {
                     self.pointer_enter_serial = Some(serial);
                     self.last_cursor_shape = None;
-                    let actions = self.ui.handle_input(PickerInput::PointerMove { x, y });
+                    let input = if self.consume_warp_echo(x) {
+                        PickerInput::PointerWarp { x, y }
+                    } else {
+                        PickerInput::PointerMove { x, y }
+                    };
+                    self.last_pointer_pos = Some((x, y));
+                    let actions = self.ui.handle_input(input);
                     self.dispatch_ui_actions(actions);
                     self.update_cursor_shape(x, y);
                     handled_any = true;
@@ -1516,18 +1671,51 @@ impl PointerHandler for PickerWaylandApp {
                 PointerEventKind::Leave { .. } => {
                     self.pointer_enter_serial = None;
                     self.last_cursor_shape = None;
+                    self.last_pointer_pos = None;
+                    self.pending_warp = None;
                     let actions = self.ui.handle_input(PickerInput::PointerLeave);
                     self.dispatch_ui_actions(actions);
                     handled_any = true;
                 }
-                PointerEventKind::Motion { .. } => {
-                    let actions = self.ui.handle_input(PickerInput::PointerMove { x, y });
+                PointerEventKind::Motion { time } => {
+                    let is_warp_echo = self.consume_warp_echo(x);
+                    let input = if is_warp_echo {
+                        PickerInput::PointerWarp { x, y }
+                    } else {
+                        PickerInput::PointerMove { x, y }
+                    };
+                    let actions = self.ui.handle_input(input);
                     self.dispatch_ui_actions(actions);
+                    let prev_x = self.last_pointer_pos.map_or(x, |(px, _)| px);
+                    self.last_pointer_pos = Some((x, y));
+                    if !is_warp_echo
+                        && !self.exiting
+                        && self.pending_warp.is_none()
+                        && self.ui.is_dragging()
+                        && let Some((target_x, target_y)) = compute_drag_edge_wrap(
+                            x,
+                            y,
+                            surface_width,
+                            surface_height,
+                            x - prev_x,
+                        )
+                    {
+                        self.warp_pointer_to(
+                            time,
+                            &overlay_surface,
+                            x,
+                            target_x,
+                            target_y,
+                            surface_width,
+                            surface_height,
+                        );
+                    }
                     self.update_cursor_shape(x, y);
                     handled_any = true;
                 }
                 PointerEventKind::Press { button, .. } => {
                     if let Some(btn) = map_pointer_button(button) {
+                        self.last_pointer_pos = Some((x, y));
                         let actions = self.ui.handle_input(PickerInput::PointerPress {
                             x,
                             y,
@@ -1540,6 +1728,13 @@ impl PointerHandler for PickerWaylandApp {
                 }
                 PointerEventKind::Release { button, .. } => {
                     if let Some(btn) = map_pointer_button(button) {
+                        if self.consume_warp_echo(x) {
+                            let warp_actions =
+                                self.ui.handle_input(PickerInput::PointerWarp { x, y });
+                            self.dispatch_ui_actions(warp_actions);
+                        }
+                        self.pending_warp = None;
+                        self.last_pointer_pos = Some((x, y));
                         let actions = self.ui.handle_input(PickerInput::PointerRelease {
                             x,
                             y,
@@ -1673,6 +1868,42 @@ impl Dispatch<WpCursorShapeDeviceV1, ()> for PickerWaylandApp {
     }
 }
 
+impl Dispatch<WpPointerWarpV1, ()> for PickerWaylandApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpPointerWarpV1,
+        _event: <WpPointerWarpV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwlrVirtualPointerManagerV1, ()> for PickerWaylandApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwlrVirtualPointerManagerV1,
+        _event: <ZwlrVirtualPointerManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwlrVirtualPointerV1, ()> for PickerWaylandApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwlrVirtualPointerV1,
+        _event: <ZwlrVirtualPointerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
 delegate_registry!(PickerWaylandApp);
 delegate_dispatch2!(PickerWaylandApp);
 
@@ -1718,6 +1949,10 @@ pub fn run_overlay(
         .ok();
     let cursor_shape_mgr = globals
         .bind::<WpCursorShapeManagerV1, _, _>(&qh, 1..=2, ())
+        .ok();
+    let pointer_warp_mgr = globals.bind::<WpPointerWarpV1, _, _>(&qh, 1..=1, ()).ok();
+    let virtual_pointer_mgr = globals
+        .bind::<ZwlrVirtualPointerManagerV1, _, _>(&qh, 1..=2, ())
         .ok();
 
     // 3. Initialize EGL + GL renderer + text atlas + bounded async thumbnail cache.
@@ -1806,11 +2041,18 @@ pub fn run_overlay(
         viewporter,
         fractional_scale_mgr,
         cursor_shape_mgr,
+        pointer_warp_mgr,
+        virtual_pointer_mgr,
+        seat: None,
+        target_output: None,
         keyboard: None,
         pointer: None,
+        virtual_pointer: None,
         cursor_shape_device: None,
         pointer_enter_serial: None,
         last_cursor_shape: None,
+        last_pointer_pos: None,
+        pending_warp: None,
         modifiers: Modifiers::default(),
         overlay: None,
         ui,
@@ -1839,6 +2081,8 @@ pub fn run_overlay(
     // 7. Pick target wl_output matching DaemonStatus.focused_output (fallback: first output).
     let (target_output, fallback_size, initial_scale) =
         select_target_output(&app.output_state, focused_output.as_deref());
+    app.target_output = target_output.clone();
+    app.ensure_virtual_pointer(&qh);
 
     let slot = OverlaySlot::new(
         &app.compositor_state,

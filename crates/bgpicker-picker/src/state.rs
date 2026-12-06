@@ -268,6 +268,12 @@ pub enum PickerInput {
         x: f32,
         y: f32,
     },
+    /// Adjusts drag anchors without moving the carousel or spiking flick velocity
+    /// after the compositor warps the pointer across a screen edge.
+    PointerWarp {
+        x: f32,
+        y: f32,
+    },
     PointerLeave,
     PointerPress {
         x: f32,
@@ -1251,6 +1257,9 @@ impl PickerUi {
             }
             PickerInput::PointerMove { x, y } => {
                 self.handle_pointer_move(x, y);
+            }
+            PickerInput::PointerWarp { x, y } => {
+                self.handle_pointer_warp(x, y);
             }
             PickerInput::PointerLeave => {
                 self.handle_pointer_leave();
@@ -2466,6 +2475,27 @@ impl PickerUi {
                 self.dirty = true;
                 return;
             }
+        }
+
+        self.update_hover_state();
+    }
+
+    fn handle_pointer_warp(&mut self, x: f32, y: f32) {
+        let prev_x = if self.pointer_inside {
+            self.pointer_x
+        } else {
+            x
+        };
+        let jump_dx = x - prev_x;
+        self.pointer_x = x;
+        self.pointer_y = y;
+        self.pointer_inside = true;
+
+        if self.drag_started {
+            self.drag_anchor_x += jump_dx;
+            self.drag_last_x += jump_dx;
+            self.press_x += jump_dx;
+            self.drag_last_sample_s = self.monotonic_s;
         }
 
         self.update_hover_state();

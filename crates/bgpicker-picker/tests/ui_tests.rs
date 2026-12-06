@@ -1887,3 +1887,91 @@ fn a_new_picker_opens_on_the_layered_page_when_layered_is_active() {
     assert_eq!(ui.active_unfiltered_count(), 0);
     assert_eq!(ui.selector_layout().mode_opacity, 0.0);
 }
+
+#[test]
+fn pointer_warp_keeps_carousel_drag_and_velocity_continuous_across_edges() {
+    let mut ui = PickerUi::new(PickerConfig::default(), 1920.0, 1080.0);
+    ui.handle_input(PickerInput::SetCatalog {
+        images: sample_images(),
+        videos: sample_videos(),
+    });
+    ui.handle_input(PickerInput::StartOpen);
+    for _ in 0..40 {
+        ui.tick(0.016, &mut Vec::new());
+    }
+    assert_eq!(ui.current_index(), 0);
+
+    let mut acts = Vec::new();
+    // 1. Start dragging left toward the left screen edge.
+    ui.handle_input(PickerInput::PointerPress {
+        x: 240.0,
+        y: 540.0,
+        button: MouseButton::Left,
+    });
+    for x in [200.0, 100.0, 1.0] {
+        ui.tick(0.016, &mut acts);
+        ui.handle_input(PickerInput::PointerMove { x, y: 540.0 });
+    }
+    assert!(ui.is_dragging());
+    let scroll_at_left_edge = ui.scroll_pos();
+    assert!(
+        scroll_at_left_edge > 0.3,
+        "dragging left should advance scroll_pos positively, got {scroll_at_left_edge}"
+    );
+
+    // 2. Compositor warps pointer from left edge (1.0) to right edge (1912.0).
+    ui.handle_input(PickerInput::PointerWarp { x: 1912.0, y: 540.0 });
+    assert!(ui.is_dragging());
+    assert!(
+        (ui.scroll_pos() - scroll_at_left_edge).abs() < 1e-4,
+        "PointerWarp must preserve scroll_pos across coordinate jump: before={scroll_at_left_edge}, after={}",
+        ui.scroll_pos()
+    );
+
+    // 3. Continuing to drag left from right edge advances scroll seamlessly.
+    for x in [1812.0, 1712.0, 1612.0] {
+        ui.tick(0.016, &mut acts);
+        ui.handle_input(PickerInput::PointerMove { x, y: 540.0 });
+    }
+    let scroll_after_left_wrap = ui.scroll_pos();
+    assert!(
+        scroll_after_left_wrap > scroll_at_left_edge + 0.5,
+        "drag after left->right warp should keep increasing scroll_pos: before={scroll_at_left_edge}, after={scroll_after_left_wrap}"
+    );
+
+    // 4. Drag right slowly back to the right edge so flick velocity is tiny,
+    // then warp right -> left (1919.0 -> 8.0).
+    for x in [1670.0, 1730.0, 1790.0, 1850.0, 1919.0] {
+        ui.tick(0.2, &mut acts);
+        ui.handle_input(PickerInput::PointerMove { x, y: 540.0 });
+    }
+    let scroll_at_right_edge = ui.scroll_pos();
+    ui.handle_input(PickerInput::PointerWarp { x: 8.0, y: 540.0 });
+    assert!(
+        (ui.scroll_pos() - scroll_at_right_edge).abs() < 1e-4,
+        "PointerWarp right->left must preserve scroll_pos: before={scroll_at_right_edge}, after={}",
+        ui.scroll_pos()
+    );
+
+    // 5. Tiny move after warp then release: releasing immediately after PointerWarp
+    // must NOT inject a synthetic flick velocity from the coordinate jump itself.
+    ui.tick(0.016, &mut acts);
+    ui.handle_input(PickerInput::PointerMove { x: 10.0, y: 540.0 });
+    let scroll_before_release = ui.scroll_pos();
+    let release_acts = ui.handle_input(PickerInput::PointerRelease {
+        x: 12.0,
+        y: 540.0,
+        button: MouseButton::Left,
+    });
+    assert!(release_acts.is_empty());
+    assert!(!ui.is_dragging());
+    let expected_nearest = scroll_before_release.round().rem_euclid(4.0) as usize;
+    for _ in 0..40 {
+        ui.tick(0.016, &mut acts);
+    }
+    assert_eq!(
+        ui.current_index(),
+        expected_nearest,
+        "releasing slowly after PointerWarp must snap to nearest card ({expected_nearest}), not trigger a giant warp flick"
+    );
+}
