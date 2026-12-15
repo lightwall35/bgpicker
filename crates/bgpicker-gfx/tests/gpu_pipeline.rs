@@ -178,6 +178,8 @@ fn transition_effects_render_expected_pixels_on_gpu() {
         TransitionEffect::Wave,
         TransitionEffect::Grow,
         TransitionEffect::Outer,
+        TransitionEffect::Strips,
+        TransitionEffect::Curtain,
     ] {
         let mut layer = LayerPipeline::new(LayerRole::Wallpaper, true);
         layer.set_progress(0.0, 0);
@@ -244,6 +246,32 @@ fn transition_effects_render_expected_pixels_on_gpu() {
             TransitionEffect::Outer => {
                 assert_near_rgb(target.read_pixel_top_down(&egl.gl, 0.5, 0.5), 1.0, 0.0, 0.0);
                 assert_near_rgb(target.read_pixel_top_down(&egl.gl, 0.98, 0.02), 0.0, 0.0, 1.0);
+            }
+            TransitionEffect::Strips => {
+                // Strip 0 (top, left->right) has already swept in blue at x=0.05;
+                // strip 6 (bottom, left->right, staggered after 0.45) is still red at x=0.05.
+                assert_near_rgb(target.read_pixel_top_down(&egl.gl, 0.05, 0.07), 0.0, 0.0, 1.0);
+                assert_near_rgb(target.read_pixel_top_down(&egl.gl, 0.05, 0.93), 1.0, 0.0, 0.0);
+                // Strip 0 frosted leading band sits ahead of covMain (~x=0.68..0.90):
+                // blurred red/green tinted toward frosted white (all RGB channels > 0.1).
+                let frosted = target.read_pixel_top_down(&egl.gl, 0.80, 0.07);
+                assert!(
+                    frosted[1] > 0.15 && frosted[2] > 0.15 && frosted[2] < 0.6,
+                    "expected frosted-glass trailing band in strips, got {frosted:?}"
+                );
+            }
+            TransitionEffect::Curtain => {
+                // Strip 0 (leftmost, moving up) has revealed blue at the bottom;
+                // strip 8 (rightmost, barely started) still shows old green at middle height.
+                assert_near_rgb(target.read_pixel_top_down(&egl.gl, 0.08, 0.95), 0.0, 0.0, 1.0);
+                assert_near_rgb(target.read_pixel_top_down(&egl.gl, 0.97, 0.50), 0.0, 1.0, 0.0);
+                // Strip 0 frosted trailing curtain sits just below the sliding old strip (~y=0.14):
+                // blurred blue tinted with frosted white (r > 0.15, b > 0.7).
+                let frosted = target.read_pixel_top_down(&egl.gl, 0.08, 0.14);
+                assert!(
+                    frosted[0] > 0.15 && frosted[2] > 0.70,
+                    "expected frosted-glass trailing curtain, got {frosted:?}"
+                );
             }
             TransitionEffect::None => unreachable!(),
         }

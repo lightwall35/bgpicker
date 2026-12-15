@@ -84,6 +84,95 @@ uniform sampler2D u_oldUvSource;
 uniform sampler2D u_newSource;
 uniform sampler2D u_newUvSource;
 
+float easeInOutCubic(float t) {
+    float x = clamp(t, 0.0, 1.0);
+    return x < 0.5 ? 4.0 * x * x * x : 1.0 - pow(-2.0 * x + 2.0, 3.0) * 0.5;
+}
+
+float easeInOutQuart(float t) {
+    float x = clamp(t, 0.0, 1.0);
+    return x < 0.5 ? 8.0 * x * x * x * x : 1.0 - pow(-2.0 * x + 2.0, 4.0) * 0.5;
+}
+
+vec4 sampleSlotClamped(sampler2D primaryTex, sampler2D uvTex, int mode, vec2 uv) {
+    return sampleSlot(primaryTex, uvTex, mode, clamp(uv, vec2(0.001), vec2(0.999)));
+}
+
+vec4 sampleFrosted(
+    sampler2D primaryTex,
+    sampler2D uvTex,
+    int mode,
+    vec2 uv,
+    vec2 rectSize,
+    float pxScale
+) {
+    vec2 r = (pxScale * 14.0) / max(rectSize, vec2(1.0));
+    vec4 acc = sampleSlotClamped(primaryTex, uvTex, mode, uv) * 0.16;
+    acc += sampleSlotClamped(primaryTex, uvTex, mode, uv + vec2( 0.50,  0.15) * r) * 0.10;
+    acc += sampleSlotClamped(primaryTex, uvTex, mode, uv + vec2(-0.50, -0.15) * r) * 0.10;
+    acc += sampleSlotClamped(primaryTex, uvTex, mode, uv + vec2(-0.15,  0.50) * r) * 0.10;
+    acc += sampleSlotClamped(primaryTex, uvTex, mode, uv + vec2( 0.15, -0.50) * r) * 0.10;
+    acc += sampleSlotClamped(primaryTex, uvTex, mode, uv + vec2( 0.92, -0.38) * r) * 0.08;
+    acc += sampleSlotClamped(primaryTex, uvTex, mode, uv + vec2(-0.92,  0.38) * r) * 0.08;
+    acc += sampleSlotClamped(primaryTex, uvTex, mode, uv + vec2( 0.38,  0.92) * r) * 0.08;
+    acc += sampleSlotClamped(primaryTex, uvTex, mode, uv + vec2(-0.38, -0.92) * r) * 0.08;
+    acc += sampleSlotClamped(primaryTex, uvTex, mode, uv + vec2( 1.25,  0.75) * r) * 0.03;
+    acc += sampleSlotClamped(primaryTex, uvTex, mode, uv + vec2(-1.25, -0.75) * r) * 0.03;
+    acc += sampleSlotClamped(primaryTex, uvTex, mode, uv + vec2(-0.75,  1.25) * r) * 0.03;
+    acc += sampleSlotClamped(primaryTex, uvTex, mode, uv + vec2( 0.75, -1.25) * r) * 0.03;
+    vec3 glass = mix(acc.rgb, vec3(0.94, 0.96, 1.0), 0.24);
+    return vec4(glass, 1.0);
+}
+
+vec4 evalCurtainStrip(
+    float idx,
+    float p,
+    vec2 pixel,
+    float pxScale,
+    vec2 newUV,
+    vec4 after
+) {
+    bool goUp = mod(idx, 2.0) < 0.5;
+    float layerGap = 0.10;
+    float stagger = 0.042;
+    float travel = 0.564;
+    float pMain = easeInOutCubic((p - idx * stagger) / travel);
+    float pAcc = easeInOutCubic((p - layerGap - idx * stagger) / travel);
+
+    float spanH = u_resolution.y + 6.0;
+    float offMain = pMain * spanH;
+    float dyMain = goUp ? -offMain : offMain;
+    float topMain = dyMain - 1.0;
+    float botMain = dyMain + u_resolution.y + 1.0;
+    float covMain = smoothstep(-0.75, 0.75, pixel.y - topMain)
+                  * smoothstep(-0.75, 0.75, botMain - pixel.y);
+
+    float offAcc = pAcc * spanH;
+    float dyAcc = goUp ? -offAcc : offAcc;
+    float topAcc = dyAcc - 1.0;
+    float botAcc = dyAcc + u_resolution.y + 1.0;
+    float covAcc = smoothstep(-0.75, 0.75, pixel.y - topAcc)
+                 * smoothstep(-0.75, 0.75, botAcc - pixel.y);
+
+    vec2 shiftedOldUV = (vec2(pixel.x, pixel.y - dyMain) - u_oldRect.xy) / max(u_oldRect.zw, vec2(1.0));
+    vec4 slidingBefore = sampleSlotClamped(u_oldSource, u_oldUvSource, u_oldMode, shiftedOldUV);
+
+    float frostMask = clamp(covAcc * (1.0 - covMain), 0.0, 1.0);
+    vec4 base = after;
+    if (frostMask > 0.001) {
+        vec4 frost = sampleFrosted(u_newSource, u_newUvSource, u_newMode, newUV, u_newRect.zw, pxScale);
+        float mainEdgeY = goUp ? botMain : topMain;
+        float accEdgeY = goUp ? botAcc : topAcc;
+        float rim = max(
+            smoothstep(2.0, 0.0, abs(pixel.y - mainEdgeY)) * step(0.001, pMain) * step(pMain, 0.999),
+            smoothstep(2.0, 0.0, abs(pixel.y - accEdgeY)) * step(0.001, pAcc) * step(pAcc, 0.999)
+        );
+        frost.rgb = mix(frost.rgb, vec3(1.0), 0.16 * rim);
+        base = mix(after, frost, frostMask);
+    }
+    return mix(base, slidingBefore, covMain);
+}
+
 void main() {
     vec2 pixel = v_uv * u_resolution;
     vec2 oldUV = (pixel - u_oldRect.xy) / max(u_oldRect.zw, vec2(1.0));
@@ -92,7 +181,17 @@ void main() {
     vec4 after = sampleSlot(u_newSource, u_newUvSource, u_newMode, newUV);
 
     float p = clamp(u_transitionProgress, 0.0, 1.0);
-    float mask = p;
+    if (p <= 0.0) {
+        fragColor = before * u_opacity;
+        return;
+    }
+    if (p >= 1.0) {
+        fragColor = after * u_opacity;
+        return;
+    }
+
+    vec4 outColor = mix(before, after, p);
+    float pxScale = max(min(u_resolution.x, u_resolution.y) / 1080.0, 0.6);
 
     if (u_effectKind == 1 || u_effectKind == 2) {
         float span = max(dot(abs(u_direction), u_resolution), 1.0);
@@ -104,21 +203,88 @@ void main() {
         float edge = 1.5 / span;
         float extra = u_effectKind == 2 ? u_wave.y / span : 0.0;
         float threshold = mix(-extra - edge, 1.0 + extra + edge, p);
-        mask = 1.0 - smoothstep(threshold - edge, threshold + edge, coordinate);
+        float mask = 1.0 - smoothstep(threshold - edge, threshold + edge, coordinate);
+        outColor = mix(before, after, mask);
     } else if (u_effectKind == 3 || u_effectKind == 4) {
         vec2 center = u_origin * u_resolution;
         float radius = max(length(max(center, u_resolution - center)), 1.0);
         float distance = length(pixel - center) / radius;
         float edge = 1.5 / radius;
-        if (u_effectKind == 3)
-            mask = 1.0 - smoothstep(p - edge, p + edge, distance);
-        else
-            mask = smoothstep(1.0 - p - edge, 1.0 - p + edge, distance);
+        float mask = u_effectKind == 3
+            ? 1.0 - smoothstep(p - edge, p + edge, distance)
+            : smoothstep(1.0 - p - edge, 1.0 - p + edge, distance);
+        outColor = mix(before, after, mask);
+    } else if (u_effectKind == 6) {
+        // 7 horizontal alternating strips sweeping from left/right with 14-degree slanted fronts
+        // and a translucent frosted-glass leading band.
+        float skew = 0.249328;
+        float bh = max(u_resolution.y / 7.0, 1.0);
+        float idx = clamp(floor(pixel.y / bh), 0.0, 6.0);
+        bool fromLeft = mod(idx, 2.0) < 0.5;
+        float localY = pixel.y - idx * bh;
+        float slant = (localY - bh * 0.5) * skew;
+        float span = u_resolution.x + bh * skew + 4.0;
+
+        float layerGap = 0.14;
+        float stagger = 0.055;
+        float travel = 0.53;
+        float pAcc = easeInOutQuart((p - idx * stagger) / travel);
+        float pMain = easeInOutQuart((p - layerGap - idx * stagger) / travel);
+
+        float leadAcc = pAcc * span;
+        float leadMain = pMain * span;
+        float edgeAcc = fromLeft
+            ? (leadAcc - bh * 0.5 * skew - 2.0 - slant)
+            : (u_resolution.x - leadAcc + bh * 0.5 * skew + 2.0 - slant);
+        float edgeMain = fromLeft
+            ? (leadMain - bh * 0.5 * skew - 2.0 - slant)
+            : (u_resolution.x - leadMain + bh * 0.5 * skew + 2.0 - slant);
+
+        float covAcc = fromLeft
+            ? smoothstep(-0.75, 0.75, edgeAcc - pixel.x)
+            : smoothstep(-0.75, 0.75, pixel.x - edgeAcc);
+        float covMain = fromLeft
+            ? smoothstep(-0.75, 0.75, edgeMain - pixel.x)
+            : smoothstep(-0.75, 0.75, pixel.x - edgeMain);
+
+        float frostMask = clamp(covAcc * (1.0 - covMain), 0.0, 1.0);
+        vec4 base = before;
+        if (frostMask > 0.001) {
+            vec4 frost = sampleFrosted(u_oldSource, u_oldUvSource, u_oldMode, oldUV, u_oldRect.zw, pxScale);
+            float rimAcc = smoothstep(2.0, 0.0, abs(pixel.x - edgeAcc)) * step(0.001, pAcc) * step(pAcc, 0.999);
+            float rimMain = smoothstep(2.0, 0.0, abs(pixel.x - edgeMain)) * step(0.001, pMain) * step(pMain, 0.999);
+            frost.rgb = mix(frost.rgb, vec3(1.0), 0.16 * max(rimAcc, rimMain));
+            base = mix(before, frost, frostMask);
+        }
+        outColor = mix(base, after, covMain);
+    } else if (u_effectKind == 7) {
+        // 9 tilted 14-degree vertical strips of the old wallpaper sliding alternately up/down
+        // with a trailing translucent frosted-glass curtain revealing the new wallpaper.
+        float skew = 0.249328;
+        float u = pixel.x + (pixel.y - u_resolution.y * 0.5) * skew;
+        float umin = -u_resolution.y * 0.5 * skew - 2.0;
+        float umax = u_resolution.x + u_resolution.y * 0.5 * skew + 2.0;
+        float bw = max((umax - umin) / 9.0, 1.0);
+        float uNorm = clamp((u - umin) / bw, 0.0, 8.9999);
+        float idx = floor(uNorm);
+        float fracU = uNorm - idx;
+
+        vec4 c0 = evalCurtainStrip(idx, p, pixel, pxScale, newUV, after);
+        float perpScale = 0.970296;
+        float distLeft = fracU * bw * perpScale;
+        float distRight = (1.0 - fracU) * bw * perpScale;
+        if (distLeft < 1.0 && idx > 0.0) {
+            vec4 cNbr = evalCurtainStrip(idx - 1.0, p, pixel, pxScale, newUV, after);
+            outColor = mix(cNbr, c0, smoothstep(-0.75, 0.75, distLeft));
+        } else if (distRight < 1.0 && idx < 8.0) {
+            vec4 cNbr = evalCurtainStrip(idx + 1.0, p, pixel, pxScale, newUV, after);
+            outColor = mix(cNbr, c0, smoothstep(-0.75, 0.75, distRight));
+        } else {
+            outColor = c0;
+        }
     }
 
-    if (p <= 0.0) mask = 0.0;
-    if (p >= 1.0) mask = 1.0;
-    fragColor = mix(before, after, mask) * u_opacity;
+    fragColor = outColor * u_opacity;
 }
 "#;
 

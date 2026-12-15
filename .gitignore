@@ -15,7 +15,10 @@ __pycache__/
 # Local conversation log
 /conversation.md
 
-# Built native QML plugin artifacts
+# Built legacy QML plugin artifacts
+/legacy/native/build/
+/legacy/BgPickerVideo/
+/legacy/qml/BgPickerVideo/
 /native/build/
 /BgPickerVideo/
 

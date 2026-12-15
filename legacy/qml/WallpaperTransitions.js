@@ -6,6 +6,8 @@ var choices = [
     {value: "wave", label: "波浪"},
     {value: "grow", label: "圆形展开"},
     {value: "outer", label: "圆形收拢"},
+    {value: "strips", label: "交错斜扫"},
+    {value: "curtain", label: "斜条拉帘"},
     {value: "random", label: "随机"},
     {value: "none", label: "直接"}
 ];
@@ -35,5 +37,5 @@ function settings(config) {
 }
 
 function kind(type) {
-    return {fade: 0, wipe: 1, wave: 2, grow: 3, outer: 4, none: 5}[type] || 0;
+    return {fade: 0, wipe: 1, wave: 2, grow: 3, outer: 4, none: 5, strips: 6, curtain: 7}[type] || 0;
 }

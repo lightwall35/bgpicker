@@ -353,7 +353,11 @@ impl LayerPipeline {
                 self.finish_transition(gl);
             } else {
                 let raw = (self.transition_elapsed_s / dur_s).clamp(0.0, 1.0);
-                self.transition_progress = ease_transition_bezier(raw);
+                self.transition_progress = if self.transition_spec.effect.uses_linear_progress() {
+                    raw
+                } else {
+                    ease_transition_bezier(raw)
+                };
             }
             self.needs_redraw = true;
         }

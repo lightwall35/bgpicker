@@ -60,7 +60,7 @@ fn setup_open_ui() -> PickerUi {
     let mut ui = PickerUi::new(PickerConfig::default(), 1920.0, 1080.0);
     ui.handle_input(PickerInput::SetDaemonState(DaemonStateSnapshot {
         engine: EngineKind::Full,
-        wallpaper_mode: WallpaperMode::Awww,
+        wallpaper_mode: WallpaperMode::Normal,
         video_mode: VideoMode::Normal,
         transition_type: TransitionType::Fade,
         current_wallpaper: "/wallpapers/beta_ocean.jpg".to_string(),
@@ -436,7 +436,19 @@ fn text_atlas_lazy_init_is_fast_and_bounded_to_latin_plus_cjk() {
         "lazy swash TextAtlas::new_system() should initialize quickly, took {init_ms}ms"
     );
     let t1 = Instant::now();
-    for label in ["普通", "视差", "淡化", "斜扫", "波浪", "圆形展开", "圆形收拢", "随机", "直接"] {
+    for label in [
+        "普通",
+        "视差",
+        "淡化",
+        "斜扫",
+        "波浪",
+        "圆形展开",
+        "圆形收拢",
+        "交错斜扫",
+        "斜条拉帘",
+        "随机",
+        "直接",
+    ] {
         let layout = atlas.layout_text(label, 13.0, 1.5, 1.0);
         assert!(layout.width > 0.0 && !layout.quads.is_empty());
     }
@@ -597,6 +609,8 @@ fn headless_gpu_single_pass_skewed_card_cjk_atlas_and_teardown() {
         "波浪",
         "圆形展开",
         "圆形收拢",
+        "交错斜扫",
+        "斜条拉帘",
         "随机",
         "直接",
     ] {
@@ -1218,7 +1232,7 @@ fn video_engine_opens_on_video_page_syncs_pill_and_toggles_mode() {
     let mut ui = PickerUi::new(PickerConfig::default(), 1920.0, 1080.0);
     let snap = DaemonStateSnapshot {
         engine: EngineKind::Video,
-        wallpaper_mode: WallpaperMode::Awww,
+        wallpaper_mode: WallpaperMode::Normal,
         video_mode: VideoMode::Parallax,
         transition_type: TransitionType::Fade,
         current_wallpaper: "/wallpapers/beta_ocean.jpg".to_string(),
@@ -1358,7 +1372,7 @@ fn static_engines_open_on_static_page_and_daemon_state_does_not_yank_manual_page
     let mut ui = PickerUi::new(PickerConfig::default(), 1920.0, 1080.0);
     let video_snap = DaemonStateSnapshot {
         engine: EngineKind::Video,
-        wallpaper_mode: WallpaperMode::Awww,
+        wallpaper_mode: WallpaperMode::Normal,
         video_mode: VideoMode::Parallax,
         transition_type: TransitionType::Fade,
         current_wallpaper: "/wallpapers/beta_ocean.jpg".to_string(),

@@ -70,6 +70,8 @@ pub enum TransitionEffect {
     Wave,
     Grow,
     Outer,
+    Strips,
+    Curtain,
     None,
 }
 
@@ -84,7 +86,15 @@ impl TransitionEffect {
             Self::Grow => 3,
             Self::Outer => 4,
             Self::None => 5,
+            Self::Strips => 6,
+            Self::Curtain => 7,
         }
+    }
+
+    /// Returns `true` when the shader applies its own per-strip easing over linear time `0..1`.
+    #[inline]
+    pub const fn uses_linear_progress(self) -> bool {
+        matches!(self, Self::Strips | Self::Curtain)
     }
 
     pub fn from_name(name: &str) -> Self {
@@ -94,6 +104,8 @@ impl TransitionEffect {
             "wave" => Self::Wave,
             "grow" => Self::Grow,
             "outer" => Self::Outer,
+            "strips" => Self::Strips,
+            "curtain" => Self::Curtain,
             "none" => Self::None,
             _ => Self::Fade,
         }

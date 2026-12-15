@@ -386,15 +386,33 @@ fn cli_parser_covers_full_contract() {
         "--keep-backdrop",
         "wall.png",
         "--mode",
-        "awww",
+        "normal",
     ])
     .unwrap();
     assert_eq!(
         c,
         CtlCommand::ApplyStatic {
             path: PathBuf::from("wall.png"),
-            mode: Some(WallpaperMode::Awww),
+            mode: Some(WallpaperMode::Normal),
             backdrop: BackdropOverride::Keep,
+        }
+    );
+
+    // Legacy `awww` CLI alias still resolves cleanly to `Normal`.
+    let (_, c_alias) = parse_args(["apply-static", "wall.png", "--mode", "awww"]).unwrap();
+    assert_eq!(
+        c_alias,
+        CtlCommand::ApplyStatic {
+            path: PathBuf::from("wall.png"),
+            mode: Some(WallpaperMode::Normal),
+            backdrop: BackdropOverride::Auto,
+        }
+    );
+    assert_eq!(
+        parse_args(["mode", "awww"]).unwrap().1,
+        CtlCommand::Mode {
+            action: Some(ModeAction::Normal),
+            backdrop: BackdropOverride::Auto,
         }
     );
 
@@ -559,7 +577,7 @@ fn daemon_static_mode_backdrop_engine_and_error_rollback() {
     let bad = client
         .call(&Request::ApplyStatic {
             path: proj.join("wallpapers/missing.png"),
-            mode: Some(WallpaperMode::Awww),
+            mode: Some(WallpaperMode::Normal),
             instant: false,
             backdrop: BackdropOverride::Auto,
         })
@@ -581,7 +599,7 @@ fn daemon_static_mode_backdrop_engine_and_error_rollback() {
         .unwrap();
     assert!(resp.ok);
     let state = PersistedState::load(&paths);
-    assert_eq!(state.mode, WallpaperMode::Awww);
+    assert_eq!(state.mode, WallpaperMode::Normal);
     assert_eq!(state.backdrop_parallax, BackdropParallax::Off);
     assert!(renderer.take_ops().iter().any(|op| matches!(
         op,
@@ -1050,7 +1068,7 @@ fn foreground_backdrop_sync_custom_combos_and_overrides() {
         .status
         .success());
     let st = fetch_status();
-    assert_eq!(st.mode, WallpaperMode::Awww);
+    assert_eq!(st.mode, WallpaperMode::Normal);
     assert!(!st.backdrop_parallax);
 
     // 2. Default mode sync: awww <-> parallax animates LayerTargets::Both and persists both files.
@@ -1090,7 +1108,7 @@ fn foreground_backdrop_sync_custom_combos_and_overrides() {
     // 4. Switch to awww via toggle -> both return to off.
     assert!(run_ctl_sock(&["mode", "toggle"]).status.success());
     let st = fetch_status();
-    assert_eq!(st.mode, WallpaperMode::Awww);
+    assert_eq!(st.mode, WallpaperMode::Normal);
     assert!(!st.backdrop_parallax);
 
     // 5. Custom combo `fg=awww + bg=on` survives pure `apply-static <new_img>` AND `restore`.
@@ -1098,7 +1116,7 @@ fn foreground_backdrop_sync_custom_combos_and_overrides() {
     let _ = renderer.take_ops();
     assert!(run_ctl_sock(&["apply-static", img_b.to_str().unwrap()]).status.success());
     let st = fetch_status();
-    assert_eq!(st.mode, WallpaperMode::Awww);
+    assert_eq!(st.mode, WallpaperMode::Normal);
     assert!(st.backdrop_parallax);
     assert_eq!(
         PersistedState::load(&paths).backdrop_parallax,
@@ -1123,7 +1141,7 @@ fn foreground_backdrop_sync_custom_combos_and_overrides() {
 
     assert!(client.call(&Request::Restore).unwrap().ok);
     let st = fetch_status();
-    assert_eq!(st.mode, WallpaperMode::Awww);
+    assert_eq!(st.mode, WallpaperMode::Normal);
     assert!(st.backdrop_parallax);
 
     // 6. `--keep-backdrop` on `mode` and `apply-static` preserves custom combos in both directions.
@@ -1135,7 +1153,7 @@ fn foreground_backdrop_sync_custom_combos_and_overrides() {
 
     assert!(run_ctl_sock(&["mode", "toggle", "--keep-backdrop"]).status.success());
     let st = fetch_status();
-    assert_eq!(st.mode, WallpaperMode::Awww);
+    assert_eq!(st.mode, WallpaperMode::Normal);
     assert!(!st.backdrop_parallax);
 
     assert!(run_ctl_sock(&["backdrop-parallax", "on"]).status.success());
@@ -1155,14 +1173,14 @@ fn foreground_backdrop_sync_custom_combos_and_overrides() {
     .status
     .success());
     let st = fetch_status();
-    assert_eq!(st.mode, WallpaperMode::Awww);
+    assert_eq!(st.mode, WallpaperMode::Normal);
     assert!(st.backdrop_parallax);
 
     assert!(run_ctl_sock(&["apply-static", img_b.to_str().unwrap(), "--backdrop", "off"])
         .status
         .success());
     let st = fetch_status();
-    assert_eq!(st.mode, WallpaperMode::Awww);
+    assert_eq!(st.mode, WallpaperMode::Normal);
     assert!(!st.backdrop_parallax);
 
     // 7. Video mode sync + custom combo preservation + overrides.
@@ -2006,7 +2024,7 @@ fn cross_mode_media_switch_applies_modes_atomically_without_pre_snap() {
     assert!(client
         .call(&Request::ApplyStatic {
             path: img_a.clone(),
-            mode: Some(WallpaperMode::Awww),
+            mode: Some(WallpaperMode::Normal),
             instant: false,
             backdrop: BackdropOverride::Auto,
         })
@@ -2122,7 +2140,7 @@ fn cross_mode_media_switch_applies_modes_atomically_without_pre_snap() {
     let _ = renderer.take_ops();
     assert!(client
         .call(&Request::SetMode {
-            mode: ModeAction::Awww,
+            mode: ModeAction::Normal,
             backdrop: BackdropOverride::Auto,
         })
         .unwrap()

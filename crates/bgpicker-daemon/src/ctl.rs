@@ -262,7 +262,7 @@ where
                     transition_type: Some(kind),
                 }
             }
-            _ => return Err("usage: bgpickerctl transition [fade|wipe|wave|grow|outer|random|none]".into()),
+            _ => return Err("usage: bgpickerctl transition [fade|wipe|wave|grow|outer|strips|curtain|random|none]".into()),
         },
         "reload-settings" => {
             ensure_no_extra(sub, rest)?;
@@ -391,7 +391,7 @@ fn parse_mode_cmd(rest: &[String]) -> Result<CtlCommand, String> {
         [] => {
             if backdrop_set {
                 return Err(
-                    "--keep-backdrop/--backdrop requires a mode action (awww|parallax|toggle)"
+                    "--keep-backdrop/--backdrop requires a mode action (normal|parallax|toggle)"
                         .into(),
                 );
             }
@@ -402,12 +402,12 @@ fn parse_mode_cmd(rest: &[String]) -> Result<CtlCommand, String> {
         }
         [arg] => {
             let action = match *arg {
-                "awww" => ModeAction::Awww,
+                "normal" | "awww" => ModeAction::Normal,
                 "parallax" => ModeAction::Parallax,
                 "toggle" => ModeAction::Toggle,
                 other => {
                     return Err(format!(
-                        "invalid mode '{other}' (expected awww|parallax|toggle)"
+                        "invalid mode '{other}' (expected normal|parallax|toggle)"
                     ))
                 }
             };
@@ -417,7 +417,7 @@ fn parse_mode_cmd(rest: &[String]) -> Result<CtlCommand, String> {
             })
         }
         _ => Err(
-            "usage: bgpickerctl mode [awww|parallax|toggle] [--keep-backdrop | --backdrop <on|off|keep>]"
+            "usage: bgpickerctl mode [normal|parallax|toggle] [--keep-backdrop | --backdrop <on|off|keep>]"
                 .into(),
         ),
     }
@@ -439,7 +439,7 @@ fn parse_apply_static(rest: &[String]) -> Result<CtlCommand, String> {
                 i += 1;
                 let m = rest
                     .get(i)
-                    .ok_or_else(|| "--mode requires awww or parallax".to_string())?;
+                    .ok_or_else(|| "--mode requires normal or parallax".to_string())?;
                 mode = Some(
                     bgpicker_core::paths::WallpaperMode::from_str(m).map_err(|e| e.to_string())?,
                 );
@@ -450,7 +450,7 @@ fn parse_apply_static(rest: &[String]) -> Result<CtlCommand, String> {
             arg => {
                 if path.is_some() {
                     return Err(
-                        "usage: bgpickerctl apply-static <path> [--mode awww|parallax] [--keep-backdrop | --backdrop <on|off|keep>]"
+                        "usage: bgpickerctl apply-static <path> [--mode normal|parallax] [--keep-backdrop | --backdrop <on|off|keep>]"
                             .into(),
                     );
                 }
@@ -460,7 +460,7 @@ fn parse_apply_static(rest: &[String]) -> Result<CtlCommand, String> {
         i += 1;
     }
     let path = path.ok_or_else(|| {
-        "usage: bgpickerctl apply-static <path> [--mode awww|parallax] [--keep-backdrop | --backdrop <on|off|keep>]"
+        "usage: bgpickerctl apply-static <path> [--mode normal|parallax] [--keep-backdrop | --backdrop <on|off|keep>]"
             .to_string()
     })?;
     Ok(CtlCommand::ApplyStatic {
@@ -666,16 +666,16 @@ Commands:
   status [--json] [--no-start]
   apply-layered <scene-directory>
   layered-catalog
-  apply-static <path> [--mode awww|parallax] [--keep-backdrop | --backdrop <on|off|keep>]
+  apply-static <path> [--mode normal|parallax] [--keep-backdrop | --backdrop <on|off|keep>]
   restore
-  mode [awww|parallax|toggle] [--keep-backdrop | --backdrop <on|off|keep>]
+  mode [normal|parallax|toggle] [--keep-backdrop | --backdrop <on|off|keep>]
   backdrop-parallax [on|off|toggle]
   startup-placeholder [on|off|toggle]
   placeholder-cache [on|off|toggle]
   apply-video [normal|parallax|toggle] [path] [--keep-backdrop | --backdrop <on|off|keep>]
   video [status|normal|parallax [path]|next] [--keep-backdrop | --backdrop <on|off|keep>]
   engine [status|full|simple|video|layered|toggle]
-  transition [fade|wipe|wave|grow|outer|random|none]
+  transition [fade|wipe|wave|grow|outer|strips|curtain|random|none]
   reload-settings
   catalog [--images <dir>] [--videos <dir>]
   picker {toggle|open|close|next|prev}
@@ -1148,12 +1148,13 @@ pub fn execute(global: CtlGlobalOpts, cmd: CtlCommand) -> Result<Option<String>,
                 if !matches!(action, PickerAction::Close) {
                     ensure_daemon_live(&client, &paths, &project_dir, false)?;
                 }
-                ensure_quickshell_running(&project_dir)?;
+                let qs_dir = qs_project_dir(&project_dir);
+                ensure_quickshell_running(&qs_dir)?;
                 let status = Command::new("qs")
                     .args([
                         "ipc",
                         "-p",
-                        &project_dir.to_string_lossy(),
+                        &qs_dir.to_string_lossy(),
                         "call",
                         "wallpaperCarousel",
                         action.qs_ipc_method(),
@@ -1409,9 +1410,19 @@ fn ensure_daemon_live(
     ))
 }
 
+fn qs_project_dir(project_dir: &Path) -> PathBuf {
+    let archived = project_dir.join("legacy").join("qml");
+    if archived.join("shell.qml").is_file() {
+        archived
+    } else {
+        project_dir.to_path_buf()
+    }
+}
+
 fn is_quickshell_running(project_dir: &Path) -> bool {
+    let qs_dir = qs_project_dir(project_dir);
     Command::new("qs")
-        .args(["ipc", "-p", &project_dir.to_string_lossy(), "show"])
+        .args(["ipc", "-p", &qs_dir.to_string_lossy(), "show"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1421,11 +1432,12 @@ fn is_quickshell_running(project_dir: &Path) -> bool {
 }
 
 fn ensure_quickshell_running(project_dir: &Path) -> Result<(), String> {
-    if is_quickshell_running(project_dir) {
+    let qs_dir = qs_project_dir(project_dir);
+    if is_quickshell_running(&qs_dir) {
         return Ok(());
     }
     let mut cmd = Command::new("qs");
-    cmd.args(["-p", &project_dir.to_string_lossy(), "-n", "-d"])
+    cmd.args(["-p", &qs_dir.to_string_lossy(), "-n", "-d"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1441,7 +1453,7 @@ fn ensure_quickshell_running(project_dir: &Path) -> Result<(), String> {
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if is_quickshell_running(project_dir) {
+        if is_quickshell_running(&qs_dir) {
             return Ok(());
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -1453,11 +1465,12 @@ fn ensure_quickshell_running(project_dir: &Path) -> Result<(), String> {
 }
 
 fn stop_quickshell_best_effort(project_dir: &Path) {
-    if !is_quickshell_running(project_dir) {
+    let qs_dir = qs_project_dir(project_dir);
+    if !is_quickshell_running(&qs_dir) {
         return;
     }
     let _ = Command::new("qs")
-        .args(["kill", "-p", &project_dir.to_string_lossy()])
+        .args(["kill", "-p", &qs_dir.to_string_lossy()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

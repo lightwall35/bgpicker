@@ -444,14 +444,14 @@ fn config_all_choices_persist_without_overwriting_other_settings() {
 }
 
 #[test]
-fn config_resolved_random_and_awww_args_describe_one_effect() {
+fn config_resolved_random_and_cli_args_describe_one_effect() {
     let raw = json!({"transition": {"type": "random"}});
     let mut rng = StdRng::seed_from_u64(42);
     for _ in 0..12 {
         let resolved = resolve_transition_with_rng(&raw, false, &mut rng);
         assert!(TransitionType::CONCRETE_EFFECTS.contains(&resolved.transition_type));
         assert_eq!(resolved.selected_type, TransitionType::Random);
-        let args = resolved.awww_args();
+        let args = resolved.cli_args();
         let type_idx = args.iter().position(|a| a == "--transition-type").unwrap();
         assert_eq!(args[type_idx + 1], resolved.transition_type.as_str());
         let pos_idx = args.iter().position(|a| a == "--transition-pos").unwrap();
@@ -708,6 +708,12 @@ fn paths_and_persisted_state_roundtrip() {
         Some(Path::new("/dynamic/clip.mp4"))
     );
     assert_eq!(loaded.video_mode, VideoMode::Parallax);
+
+    // Both `normal` and legacy `awww` persisted mode values map to WallpaperMode::Normal.
+    atomic_write_text(&paths.mode_file(), "normal").unwrap();
+    assert_eq!(PersistedState::load(&paths).mode, WallpaperMode::Normal);
+    atomic_write_text(&paths.mode_file(), "awww").unwrap();
+    assert_eq!(PersistedState::load(&paths).mode, WallpaperMode::Normal);
 }
 
 #[test]

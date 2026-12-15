@@ -219,7 +219,9 @@ pub fn resolve_project_dir(explicit: Option<PathBuf>) -> PathBuf {
 }
 
 fn looks_like_project_dir(dir: &Path) -> bool {
-    dir.join("shell.qml").is_file()
+    (dir.join("Cargo.toml").is_file() && dir.join("crates").is_dir())
+        || dir.join("legacy").join("qml").join("shell.qml").is_file()
+        || dir.join("shell.qml").is_file()
         || (dir.join("wallpapers").is_dir() && dir.join("dynamic").is_dir())
 }
 

@@ -22,22 +22,23 @@ pub enum PathsError {
 #[serde(rename_all = "lowercase")]
 pub enum WallpaperMode {
     #[default]
-    Awww,
+    #[serde(alias = "awww")]
+    Normal,
     Parallax,
 }
 
 impl WallpaperMode {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Awww => "awww",
+            Self::Normal => "normal",
             Self::Parallax => "parallax",
         }
     }
 
     pub const fn toggled(self) -> Self {
         match self {
-            Self::Awww => Self::Parallax,
-            Self::Parallax => Self::Awww,
+            Self::Normal => Self::Parallax,
+            Self::Parallax => Self::Normal,
         }
     }
 }
@@ -47,7 +48,7 @@ impl FromStr for WallpaperMode {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim() {
-            "awww" => Ok(Self::Awww),
+            "normal" | "awww" => Ok(Self::Normal),
             "parallax" => Ok(Self::Parallax),
             other => Err(PathsError::InvalidValue {
                 field: "mode",
@@ -398,7 +399,9 @@ pub fn resolve_project_dir(explicit: Option<PathBuf>) -> PathBuf {
 }
 
 fn looks_like_project_dir(dir: &Path) -> bool {
-    dir.join("shell.qml").is_file()
+    (dir.join("Cargo.toml").is_file() && dir.join("crates").is_dir())
+        || dir.join("legacy").join("qml").join("shell.qml").is_file()
+        || dir.join("shell.qml").is_file()
         || (dir.join("wallpapers").is_dir() && dir.join("dynamic").is_dir())
 }
 

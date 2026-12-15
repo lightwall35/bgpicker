@@ -11,7 +11,7 @@ import random
 import sys
 import tempfile
 
-TYPES = ("fade", "wipe", "wave", "grow", "outer", "random", "none")
+TYPES = ("fade", "wipe", "wave", "grow", "outer", "strips", "curtain", "random", "none")
 
 
 def settings_path():
@@ -92,7 +92,7 @@ def resolve(config, instant=False):
     value = normalize(config)
     value["selectedType"] = value["type"]
     if value["type"] == "random":
-        value["type"] = random.choice(TYPES[:5])
+        value["type"] = random.choice(TYPES[:7])
     if instant or value["durationMs"] == 0:
         value["type"] = "none"
         value["durationMs"] = 0

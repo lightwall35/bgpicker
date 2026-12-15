@@ -24,7 +24,8 @@ pub enum ProtocolError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModeAction {
-    Awww,
+    #[serde(alias = "awww")]
+    Normal,
     Parallax,
     Toggle,
 }

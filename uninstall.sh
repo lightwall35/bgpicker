@@ -149,6 +149,7 @@ stop_processes() {
         run_or_dry "$ctl" stop >/dev/null 2>&1 || true
     fi
     if command -v qs >/dev/null 2>&1; then
+        run_or_dry qs kill -p "$SCRIPT_DIR/legacy/qml" >/dev/null 2>&1 || true
         run_or_dry qs kill -p "$SCRIPT_DIR" >/dev/null 2>&1 || true
     fi
     if [[ -x "$SCRIPT_DIR/simple_wallpaper.sh" ]]; then
@@ -374,7 +375,7 @@ done
 shopt -u nullglob
 
 # 5. Clean local build & bytecode artifacts inside repository.
-for rel in native/build BgPickerVideo __pycache__ crates/__pycache__ tests/__pycache__; do
+for rel in legacy/native/build legacy/BgPickerVideo legacy/qml/BgPickerVideo legacy/python/__pycache__ native/build BgPickerVideo __pycache__ crates/__pycache__ tests/__pycache__; do
     if [[ -e "$SCRIPT_DIR/$rel" ]]; then
         run_or_dry rm -rf "$SCRIPT_DIR/$rel"
     fi

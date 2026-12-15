@@ -65,7 +65,7 @@ args = sys.argv[1:]
 if args == ["engine", "status"]:
     print(os.environ.get("MOCK_ENGINE_STATUS", "full"))
 elif args == ["mode"]:
-    print(os.environ.get("MOCK_MODE_STATUS", "awww"))
+    print(os.environ.get("MOCK_MODE_STATUS", "normal"))
 elif args == ["backdrop-parallax"]:
     print(os.environ.get("MOCK_BACKDROP_STATUS", "off"))
 elif args == ["transition"]:
@@ -247,172 +247,6 @@ int main(int argc, char **argv) {
         missing = self.run_command([str(PROJECT / "prepare_wallpaper.sh")], check=False)
         self.assertNotEqual(missing.returncode, 0)
 
-    def test_switch_wallpaper_forwards_to_bgpickerctl(self):
-        self.mock_ctl_and_qs()
-        state = self.root / "state/bgpicker"
-        state.mkdir(parents=True)
-        (state / "mode").write_text("parallax\n")
-
-        self.run_command([str(PROJECT / "switch_wallpaper.sh"), str(self.original)])
-        self.run_command([str(PROJECT / "switch_wallpaper.sh"), "--mode", "awww", str(self.original)])
-        self.run_command([str(PROJECT / "switch_wallpaper.sh"), "--mode", "toggle", str(self.original)])
-        self.run_command([str(PROJECT / "switch_wallpaper.sh"), "--mode", "toggle"])
-
-        resolved = str(self.original.resolve())
-        self.assertEqual(
-            self.read_calls(),
-            [
-                ["bgpickerctl", ["apply-static", resolved]],
-                ["bgpickerctl", ["apply-static", resolved, "--mode", "awww"]],
-                ["bgpickerctl", ["apply-static", resolved, "--mode", "awww"]],
-                ["bgpickerctl", ["mode", "toggle"]],
-            ],
-        )
-
-    def test_switch_wallpaper_restore_and_engine_guards(self):
-        self.mock_ctl_and_qs()
-        state = self.root / "state/bgpicker"
-        state.mkdir(parents=True)
-
-        # No current_wallpaper -> restore is a no-op
-        self.run_command([str(PROJECT / "switch_wallpaper.sh"), "--restore"])
-        self.assertEqual(self.read_calls(), [])
-
-        (state / "current_wallpaper").write_text(str(self.original) + "\n")
-        self.run_command([str(PROJECT / "switch_wallpaper.sh"), "--restore"])
-        self.assertEqual(self.read_calls(), [["bgpickerctl", ["restore"]]])
-
-        # Video engine refuses static switch
-        (state / "engine").write_text("video\n")
-        res = self.run_command([str(PROJECT / "switch_wallpaper.sh"), str(self.original)], check=False)
-        self.assertNotEqual(res.returncode, 0)
-
-        # Simple engine rejects --mode and routes image to pure dual-swaybg simple_wallpaper.sh
-        self.mock_swaybg()
-        (state / "engine").write_text("simple\n")
-        res = self.run_command([str(PROJECT / "switch_wallpaper.sh"), "--mode", "parallax"], check=False)
-        self.assertNotEqual(res.returncode, 0)
-        calls_before = len(self.read_calls())
-        self.run_command([str(PROJECT / "switch_wallpaper.sh"), str(self.original)])
-        resolved = str(self.original.resolve())
-        self.assertEqual((state / "current_wallpaper").read_text(), resolved + "\n")
-        new_calls = self.read_calls()[calls_before:]
-        self.assertFalse(any(c[0] == "bgpickerctl" for c in new_calls))
-        self.assertTrue(any(c[0] == "bgpick-fg" and "-i" in c[1] and resolved in c[1] for c in new_calls))
-        self.run_command([str(PROJECT / "simple_wallpaper.sh"), "--stop"])
-
-    def test_switch_wallpaper_failure_preserves_previous_state(self):
-        self.mock_ctl_and_qs()
-        state = self.root / "state/bgpicker"
-        state.mkdir(parents=True)
-        (state / "current_wallpaper").write_text("previous-original\n")
-        (state / "mode").write_text("awww\n")
-        self.env["MOCK_CTL_FAIL"] = "1"
-        res = self.run_command(
-            [str(PROJECT / "switch_wallpaper.sh"), "--mode", "parallax", str(self.original)],
-            check=False,
-        )
-        self.assertNotEqual(res.returncode, 0)
-        self.assertEqual((state / "current_wallpaper").read_text(), "previous-original\n")
-        self.assertEqual((state / "mode").read_text(), "awww\n")
-
-    def test_picker_action_routes_static_video_and_mode_switches(self):
-        self.mock_ctl_and_qs()
-        state = self.root / "state/bgpicker"
-        state.mkdir(parents=True)
-        (state / "current_wallpaper").write_text(str(self.original) + "\n")
-        (state / "mode").write_text("awww\n")
-
-        self.run_command([str(PROJECT / "picker_action.sh"), "video", "parallax", "/tmp/demo.mp4"])
-        self.run_command([str(PROJECT / "picker_action.sh"), "static", str(self.original)])
-        self.run_command([str(PROJECT / "picker_action.sh"), "mode", "toggle"])
-
-        (state / "engine").write_text("video\n")
-        self.run_command([str(PROJECT / "picker_action.sh"), "mode", "toggle"])
-
-        self.assertEqual(
-            self.read_calls(),
-            [
-                ["bgpickerctl", ["apply-video", "parallax", "/tmp/demo.mp4"]],
-                ["bgpickerctl", ["apply-static", str(self.original)]],
-                ["bgpickerctl", ["mode", "toggle"]],
-                ["bgpickerctl", ["apply-static", str(self.original), "--mode", "parallax"]],
-            ],
-        )
-
-    def test_wallpaper_engine_and_qs_picker_lifecycle(self):
-        self.mock_ctl_and_qs()
-        # Default native picker mode: no resident qs process is spawned.
-        self.env["MOCK_ENGINE_STATUS"] = "full"
-        self.run_command([str(PROJECT / "wallpaper_engine.sh"), "startup"])
-        self.assertFalse((self.root / "qs.alive").exists())
-
-        # Entering simple still stops legacy qs if it happened to be running.
-        (self.root / "qs.alive").write_text("1")
-        self.env["MOCK_ENGINE_STATUS"] = "simple"
-        self.run_command([str(PROJECT / "wallpaper_engine.sh"), "simple"])
-        self.assertFalse((self.root / "qs.alive").exists())
-
-        self.run_command([str(PROJECT / "wallpaper_engine.sh"), "full", str(self.original), "parallax"])
-        self.assertFalse((self.root / "qs.alive").exists())
-
-        ctl_calls = [c[1] for c in self.read_calls() if c[0] == "bgpickerctl"]
-        self.assertIn(["startup"], ctl_calls)
-        self.assertIn(["engine", "simple"], ctl_calls)
-        self.assertIn(["apply-static", str(self.original), "--mode", "parallax"], ctl_calls)
-
-        # Legacy BGPICKER_USE_QS=1 fallback preserves resident qs lifecycle.
-        qs_env = dict(self.env, BGPICKER_USE_QS="1", MOCK_ENGINE_STATUS="full")
-        self.run_command([str(PROJECT / "wallpaper_engine.sh"), "startup"], env=qs_env)
-        self.assertTrue((self.root / "qs.alive").exists())
-
-        self.run_command([str(PROJECT / "wallpaper_engine.sh"), "simple"], env=dict(qs_env, MOCK_ENGINE_STATUS="simple"))
-        self.assertFalse((self.root / "qs.alive").exists())
-
-        self.run_command([str(PROJECT / "wallpaper_engine.sh"), "full", str(self.original), "parallax"], env=qs_env)
-        self.assertTrue((self.root / "qs.alive").exists())
-
-    def test_wallpaper_engine_status_and_toggle_transitions(self):
-        self.mock_ctl_and_qs()
-        state = self.root / "state/bgpicker"
-        state.mkdir(parents=True)
-
-        # Persisted simple status is returned without invoking bgpickerctl / waking daemon
-        (state / "engine").write_text("simple\n")
-        fail_env = dict(self.env, MOCK_CTL_FAIL="1")
-        status_res = self.run_command([str(PROJECT / "wallpaper_engine.sh"), "status"], env=fail_env)
-        self.assertEqual(status_res.stdout.strip(), "simple")
-        self.assertEqual(self.read_calls(), [])
-
-        # startup when engine=simple delegates to bgpickerctl startup and keeps qs stopped
-        (self.root / "qs.alive").write_text("1")
-        self.env["MOCK_ENGINE_STATUS"] = "simple"
-        self.run_command([str(PROJECT / "wallpaper_engine.sh"), "startup"])
-        self.assertFalse((self.root / "qs.alive").exists())
-
-        # Non-simple status delegates to bgpickerctl engine status
-        (state / "engine").write_text("full\n")
-        self.env["MOCK_ENGINE_STATUS"] = "full"
-        self.assertEqual(
-            self.run_command([str(PROJECT / "wallpaper_engine.sh"), "status"]).stdout.strip(),
-            "full",
-        )
-
-        # Default mode: toggle full -> simple stops legacy qs; toggle simple -> full does not spawn qs
-        self.env["MOCK_ENGINE_STATUS"] = "simple"
-        (self.root / "qs.alive").write_text("1")
-        self.run_command([str(PROJECT / "wallpaper_engine.sh"), "toggle"])
-        self.assertFalse((self.root / "qs.alive").exists())
-
-        self.env["MOCK_ENGINE_STATUS"] = "full"
-        self.run_command([str(PROJECT / "wallpaper_engine.sh"), "toggle"])
-        self.assertFalse((self.root / "qs.alive").exists())
-
-        # Legacy BGPICKER_USE_QS=1: toggle simple -> full starts qs
-        qs_env = dict(self.env, BGPICKER_USE_QS="1", MOCK_ENGINE_STATUS="full")
-        self.run_command([str(PROJECT / "wallpaper_engine.sh"), "toggle"], env=qs_env)
-        self.assertTrue((self.root / "qs.alive").exists())
-
     def test_simple_wallpaper_dual_swaybg_lifecycle_and_stop(self):
         self.mock_swaybg()
         state = self.root / "state/bgpicker"
@@ -483,28 +317,38 @@ int main(int argc, char **argv) {
         self.assertEqual((self.root / "home/.cache/current_swaybg_img").read_text(), prev_blur)
         self.run_command([str(PROJECT / "simple_wallpaper.sh"), "--stop"])
 
-    def test_bgpicker_sh_and_backdrop_shims_and_env_override(self):
+    def test_bgpicker_sh_engine_mode_and_qs_fallback(self):
         self.mock_ctl_and_qs()
-        custom_ctl = self.root / "custom-ctl"
-        custom_log = self.root / "custom.log"
-        custom_ctl.write_text(
-            f"#!/bin/bash\nprintf '%s\\n' \"$*\" >> {json.dumps(str(custom_log))}\n"
-        )
-        custom_ctl.chmod(0o755)
-        env = dict(self.env, BGPICKERCTL=str(custom_ctl))
-        self.run_command([str(PROJECT / "backdrop_parallax.sh"), "on"], env=env)
-        self.run_command([str(PROJECT / "backdrop_awww.sh")], env=env)
-        self.assertEqual(custom_log.read_text().splitlines(), ["backdrop-parallax on", "start"])
+        state = self.root / "state/bgpicker"
+        state.mkdir(parents=True)
 
-        # Default mode delegates picker actions directly to bgpickerctl without spawning qs.
+        # Persisted simple status is returned without invoking bgpickerctl / waking daemon
+        (state / "engine").write_text("simple\n")
+        fail_env = dict(self.env, MOCK_CTL_FAIL="1")
+        status_res = self.run_command([str(PROJECT / "bgpicker.sh"), "engine", "status"], env=fail_env)
+        self.assertEqual(status_res.stdout.strip(), "simple")
+        self.assertEqual(self.read_calls(), [])
+
+        (state / "engine").write_text("full\n")
+        self.env["MOCK_ENGINE_STATUS"] = "full"
+        self.assertEqual(
+            self.run_command([str(PROJECT / "bgpicker.sh"), "engine", "status"]).stdout.strip(),
+            "full",
+        )
+
+        # Default mode delegates picker & engine & mode actions directly to bgpickerctl without spawning qs.
         self.run_command([str(PROJECT / "bgpicker.sh"), "start"])
         self.run_command([str(PROJECT / "bgpicker.sh"), "toggle"])
         self.run_command([str(PROJECT / "bgpicker.sh"), "open"])
         self.run_command([str(PROJECT / "bgpicker.sh"), "close"])
         self.run_command([str(PROJECT / "bgpicker.sh"), "next"])
         self.run_command([str(PROJECT / "bgpicker.sh"), "prev"])
-        self.run_command([str(PROJECT / "bgpicker.sh"), "transition", "wave"])
+        self.run_command([str(PROJECT / "bgpicker.sh"), "mode", "normal"])
+        self.run_command([str(PROJECT / "bgpicker.sh"), "mode", "awww"])
+        self.run_command([str(PROJECT / "bgpicker.sh"), "mode", "parallax"])
+        self.run_command([str(PROJECT / "bgpicker.sh"), "transition", "curtain"])
         self.run_command([str(PROJECT / "bgpicker.sh"), "video", "next"])
+        self.run_command([str(PROJECT / "bgpicker.sh"), "engine", "full", str(self.original), "parallax"])
         self.run_command([str(PROJECT / "bgpicker.sh"), "stop"])
         self.assertFalse((self.root / "qs.alive").exists())
 
@@ -515,21 +359,26 @@ int main(int argc, char **argv) {
         self.assertIn(["bgpickerctl", ["picker", "close"]], calls)
         self.assertIn(["bgpickerctl", ["picker", "next"]], calls)
         self.assertIn(["bgpickerctl", ["picker", "prev"]], calls)
-        self.assertIn(["bgpickerctl", ["transition", "wave"]], calls)
+        self.assertIn(["bgpickerctl", ["mode", "normal"]], calls)
+        self.assertIn(["bgpickerctl", ["mode", "awww"]], calls)
+        self.assertIn(["bgpickerctl", ["mode", "parallax"]], calls)
+        self.assertIn(["bgpickerctl", ["transition", "curtain"]], calls)
         self.assertIn(["bgpickerctl", ["video", "next"]], calls)
+        self.assertIn(["bgpickerctl", ["apply-static", str(self.original), "--mode", "parallax"]], calls)
         self.assertIn(["bgpickerctl", ["stop"]], calls)
         self.assertFalse(any(c[0] == "qs" and "-d" in c[1] for c in calls))
 
-        # Legacy BGPICKER_USE_QS=1 fallback keeps qs ipc flow and stop cleanup.
-        qs_env = dict(self.env, BGPICKER_USE_QS="1")
+        # Legacy BGPICKER_USE_QS=1 fallback points at legacy/qml and keeps stop cleanup.
+        qs_env = dict(self.env, BGPICKER_USE_QS="1", MOCK_ENGINE_STATUS="full")
         self.run_command([str(PROJECT / "bgpicker.sh"), "toggle"], env=qs_env)
         self.run_command([str(PROJECT / "bgpicker.sh"), "next"], env=qs_env)
-        self.run_command([str(PROJECT / "bgpicker.sh"), "stop"], env=qs_env)
+        self.run_command([str(PROJECT / "bgpicker.sh"), "engine", "simple"], env=dict(qs_env, MOCK_ENGINE_STATUS="simple"))
         self.assertFalse((self.root / "qs.alive").exists())
 
         calls = self.read_calls()
-        self.assertIn(["qs", ["ipc", "-p", str(PROJECT), "call", "wallpaperCarousel", "toggle"]], calls)
-        self.assertIn(["qs", ["ipc", "-p", str(PROJECT), "call", "wallpaperCarousel", "cycleNext"]], calls)
+        qs_dir = str(PROJECT / "legacy/qml")
+        self.assertIn(["qs", ["ipc", "-p", qs_dir, "call", "wallpaperCarousel", "toggle"]], calls)
+        self.assertIn(["qs", ["ipc", "-p", qs_dir, "call", "wallpaperCarousel", "cycleNext"]], calls)
 
 
 if __name__ == "__main__":

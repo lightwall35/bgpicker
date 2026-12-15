@@ -44,15 +44,27 @@ resolve_bgpickerctl() {
     return 1
 }
 
+qs_project_dir() {
+    if [[ -f "$SCRIPT_DIR/legacy/qml/shell.qml" ]]; then
+        printf '%s\n' "$SCRIPT_DIR/legacy/qml"
+    else
+        printf '%s\n' "$SCRIPT_DIR"
+    fi
+}
+
 is_qs_running() {
-    command -v qs >/dev/null 2>&1 && qs ipc -p "$SCRIPT_DIR" show &>/dev/null
+    local qs_dir
+    qs_dir="$(qs_project_dir)"
+    command -v qs >/dev/null 2>&1 && qs ipc -p "$qs_dir" show &>/dev/null
 }
 
 start_qs() {
+    local qs_dir
+    qs_dir="$(qs_project_dir)"
     if is_qs_running; then
         return 0
     fi
-    qs -p "$SCRIPT_DIR" -n -d >/dev/null 2>&1 &
+    qs -p "$qs_dir" -n -d >/dev/null 2>&1 &
     disown 2>/dev/null || true
     for _ in $(seq 1 50); do
         if is_qs_running; then
@@ -65,8 +77,10 @@ start_qs() {
 }
 
 stop_qs() {
+    local qs_dir
+    qs_dir="$(qs_project_dir)"
     if is_qs_running; then
-        qs kill -p "$SCRIPT_DIR" >/dev/null 2>&1 || true
+        qs kill -p "$qs_dir" >/dev/null 2>&1 || true
         for _ in $(seq 1 50); do
             is_qs_running || return 0
             sleep 0.1
@@ -78,9 +92,10 @@ stop_qs() {
 }
 
 send_ipc() {
-    local cmd="$1"
+    local cmd="$1" qs_dir
+    qs_dir="$(qs_project_dir)"
     start_qs || return 1
-    qs ipc -p "$SCRIPT_DIR" call wallpaperCarousel "$cmd"
+    qs ipc -p "$qs_dir" call wallpaperCarousel "$cmd"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
@@ -99,7 +114,75 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
             ;;
         engine)
             shift
-            exec "$SCRIPT_DIR/wallpaper_engine.sh" "${1:-status}" "${@:2}"
+            sub="${1:-status}"
+            case "$sub" in
+                status)
+                    if [[ "$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/bgpicker/engine" 2>/dev/null || true)" == simple ]]; then
+                        printf 'simple\n'
+                    else
+                        exec "$CTL" engine status
+                    fi
+                    ;;
+                startup)
+                    "$CTL" startup
+                    active_engine="$("$CTL" engine status 2>/dev/null || cat "${XDG_STATE_HOME:-$HOME/.local/state}/bgpicker/engine" 2>/dev/null || printf full)"
+                    if [[ "$active_engine" == simple || "$active_engine" == layered ]]; then
+                        stop_qs >/dev/null 2>&1 || true
+                    elif use_qs_picker; then
+                        start_qs >/dev/null 2>&1 || true
+                    fi
+                    ;;
+                simple)
+                    "$CTL" engine simple
+                    stop_qs >/dev/null 2>&1 || true
+                    ;;
+                layered)
+                    if [[ -n "${2:-}" ]]; then
+                        [[ $# -eq 2 ]] || { echo "Usage: $0 engine layered [scene-directory]" >&2; exit 1; }
+                        "$CTL" apply-layered "$2"
+                    else
+                        "$CTL" engine layered
+                    fi
+                    stop_qs >/dev/null 2>&1 || true
+                    ;;
+                video)
+                    if [[ -n "${3:-}" ]]; then
+                        "$CTL" apply-video "${2:-normal}" "$3"
+                    elif [[ -n "${2:-}" ]]; then
+                        "$CTL" apply-video "$2"
+                    else
+                        "$CTL" engine video
+                    fi
+                    if use_qs_picker; then
+                        start_qs >/dev/null 2>&1 || true
+                    fi
+                    ;;
+                full)
+                    if [[ -n "${2:-}" && -n "${3:-}" ]]; then
+                        "$CTL" apply-static "$2" --mode "$3"
+                    elif [[ -n "${2:-}" ]]; then
+                        "$CTL" apply-static "$2"
+                    else
+                        "$CTL" engine full
+                    fi
+                    if use_qs_picker; then
+                        start_qs >/dev/null 2>&1 || true
+                    fi
+                    ;;
+                toggle)
+                    "$CTL" engine toggle
+                    active_engine="$("$CTL" engine status 2>/dev/null || cat "${XDG_STATE_HOME:-$HOME/.local/state}/bgpicker/engine" 2>/dev/null || printf full)"
+                    if [[ "$active_engine" == simple || "$active_engine" == layered ]]; then
+                        stop_qs >/dev/null 2>&1 || true
+                    elif use_qs_picker; then
+                        start_qs >/dev/null 2>&1 || true
+                    fi
+                    ;;
+                *)
+                    echo "Usage: $0 engine [status|simple|full|video|layered [scene-directory]|toggle|startup]" >&2
+                    exit 1
+                    ;;
+            esac
             ;;
         video)
             case "${2:-status}" in
@@ -183,10 +266,10 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         mode)
             if [[ $# -eq 1 ]]; then
                 exec "$CTL" mode
-            elif [[ $# -eq 2 && ( "$2" == awww || "$2" == parallax || "$2" == toggle ) ]]; then
+            elif [[ $# -eq 2 && ( "$2" == normal || "$2" == awww || "$2" == parallax || "$2" == toggle ) ]]; then
                 exec "$CTL" mode "$2"
             else
-                echo "Usage: $0 mode [awww|parallax|toggle]" >&2
+                echo "Usage: $0 mode [normal|parallax|toggle]" >&2
                 exit 1
             fi
             ;;
@@ -226,7 +309,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
             elif [[ $# -eq 2 ]]; then
                 exec "$CTL" transition "$2"
             else
-                echo "Usage: $0 transition [fade|wipe|wave|grow|outer|random|none]" >&2
+                echo "Usage: $0 transition [fade|wipe|wave|grow|outer|strips|curtain|random|none]" >&2
                 exit 1
             fi
             ;;
@@ -235,7 +318,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
             exec "$CTL" clear-cache "$@"
             ;;
         *)
-            echo "Usage: $0 {start|stop|toggle|open|close|next|prev|mode [awww|parallax|toggle]|backdrop-parallax [on|off|toggle]|startup-placeholder [on|off|toggle]|placeholder-cache [on|off|toggle]|transition [type]|engine [status|simple|full|video|layered|toggle|startup]|apply-layered <scene>|video [status|normal|parallax [file]|next]|layered [options] <scene>|clear-cache [--deep] [--picker] [--disk] [--all]}" >&2
+            echo "Usage: $0 {start|stop|toggle|open|close|next|prev|mode [normal|parallax|toggle]|backdrop-parallax [on|off|toggle]|startup-placeholder [on|off|toggle]|placeholder-cache [on|off|toggle]|transition [type]|engine [status|simple|full|video|layered|toggle|startup]|apply-layered <scene>|video [status|normal|parallax [file]|next]|layered [options] <scene>|clear-cache [--deep] [--picker] [--disk] [--all]}" >&2
             exit 1
             ;;
     esac

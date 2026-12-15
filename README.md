@@ -4,13 +4,13 @@
 
 | 引擎 / 模式 | 清晰前景（`bgpicker:wallpaper`） | 概览模糊后景（`bgpicker:backdrop`） | 渲染后端 |
 | --- | --- | --- | --- |
-| `full` / `awww`（默认） | 原图居中铺满 | 原图 3-pass Dual-Kawase 实时／图像空间缓存模糊 | `bgpicker-daemon` (EGL + GLES) |
+| `full` / `normal`（默认） | 原图居中铺满 | 原图 3-pass Dual-Kawase 实时／图像空间缓存模糊 | `bgpicker-daemon` (EGL + GLES) |
 | `full` / `parallax` | 跟随 niri 焦点窗口列水平视差平移 | 同一套硬件渲染，默认随前景同步视差（支持 `--keep-backdrop`／独立开关） | `bgpicker-daemon` (EGL + GLES) |
 | `video` / `normal` | 硬件优先异步单解码器播放 | 单流共享，仅在概览打开与切入预热期实时 Dual-Kawase 模糊 | `bgpicker-daemon` + `bgpicker-video` |
 | `video` / `parallax` | 视频跟随 niri 焦点列水平视差平移 | 单流共享，默认同步视差或独立控制 | `bgpicker-daemon` + `bgpicker-video` |
 | `simple` | 仅更改 namespace 的本地 `swaybg` 副本（`bgpick-fg`） | `swaybg`（`^wallpaper$`）加载预生成静态模糊图 | 双 `swaybg`（退出守护进程与选择器） |
 
-> 注：命令行与配置中保留 `awww` 作为静态“普通居中填充”模式的名称以保持兼容，实际绘制与过渡特效均由 `bgpicker-daemon` 内部 OpenGL ES 管线完成，不再依赖外部 `awww-daemon` 进程。
+> 注：所有绘制与过渡特效均由 `bgpicker-daemon` 内部 OpenGL ES 管线完成，不再依赖外部 `awww-daemon` 进程；命令行与持久化状态已统一为主名称 `normal`（并静默兼容旧版 `awww` 别名）。
 
 ## 视频壁纸与选择器
 
@@ -36,13 +36,13 @@
 ```bash
 bgpickerctl status [--json] [--no-start]
 bgpickerctl picker [toggle|open|close|next|prev]
-bgpickerctl apply-static <图片路径> [--mode awww|parallax] [--keep-backdrop | --backdrop <on|off|keep>]
+bgpickerctl apply-static <图片路径> [--mode normal|parallax] [--keep-backdrop | --backdrop <on|off|keep>]
 bgpickerctl apply-video [normal|parallax|toggle] [视频路径] [--keep-backdrop | --backdrop <on|off|keep>]
-bgpickerctl mode [awww|parallax|toggle] [--keep-backdrop | --backdrop <on|off|keep>]
+bgpickerctl mode [normal|parallax|toggle] [--keep-backdrop | --backdrop <on|off|keep>]
 bgpickerctl backdrop-parallax [on|off|toggle]
 bgpickerctl startup-placeholder [on|off|toggle]
 bgpickerctl placeholder-cache [on|off|toggle]
-bgpickerctl transition [fade|wipe|wave|grow|outer|random|none]
+bgpickerctl transition [fade|wipe|wave|grow|outer|strips|curtain|random|none]
 bgpickerctl engine [status|full|simple|video|toggle]
 bgpickerctl reload-settings
 bgpickerctl clear-cache [--deep] [--picker] [--disk] [--all]
@@ -51,13 +51,13 @@ bgpickerctl clear-cache [--deep] [--picker] [--disk] [--all]
 按 `Mod+N`（或 `./bgpicker.sh toggle`）按需拉起原生纯 Rust 选择器面板 `bgpicker-picker`：
 - **按需零常驻与自动对齐页面**：关闭或确认换图后进程自动退出，空闲占用 **0 MiB**；打开时定位到当前壁纸类型对应的静态、动态或分层页。
 - **丝滑交互与动画**：支持键盘、鼠标滚轮上下切页、鼠标左键左右拖动与惯性轻甩选图、悬停无跳变连续弹簧缩放、长按 1.5 秒高分辨率原图放大预览，以及面板与顶部 `Ctrl+F` 搜索框的可中断平滑打开/关闭过渡动画。
-- **缩略图与模式控制**：静态与动态页目录通过 `bgpickerctl catalog` 扫描生成，统一以 `1280×672` JPG 缩略图缓存至 `~/.cache/bgpicker/{image,video}-thumbnails/`；面板底部提供“普通／视差”倾斜开关与 7 种切换效果按钮，切换效果全局共用，普通／视差在静态与动态页各自独立保存。
+- **缩略图与模式控制**：静态与动态页目录通过 `bgpickerctl catalog` 扫描生成，统一以 `1280×672` JPG 缩略图缓存至 `~/.cache/bgpicker/{image,video}-thumbnails/`；面板底部提供“普通／视差”倾斜开关与 9 种切换效果按钮，切换效果全局共用，普通／视差在静态与动态页各自独立保存。
 
 ### 视频解码与实时模糊机制
 
 - **单路解码共享前后景**：`bgpicker-video` 守护线程通过 FFmpeg C FFI（优先自动探测硬件加速与零拷贝，不可用时回退软件解码）解码单路视频并写入三缓冲队列，同时供前景和概览后景使用，不再需要双播放器或 `ffmpeg` 预先转码整段 1080p 模糊视频缓存。
 - **GPU Dual-Kawase 模糊与防闪烁缓存**：后景窗口 `bgpicker:backdrop` 通过 3-pass `DualKawaseBlur` 降采样／升采样着色器直接生成模糊图。静态图启用图像空间缓存（按源图计算，最大 1920×1080 约束下的 FBO 链，仅在换图或首帧计算一次），视差平移期间直接裁剪采样，消除移动时的采样闪烁；视频则仅在 `niri` 概览打开期间（以及刚切换视频的前 4 帧预热期）更新模糊金字塔，概览关闭时跳过模糊计算以节省 GPU 资源。
-- **切换体验**：切换视频、视频与静态互切，都在同一组 EGL 表面内直接播放 7 种着色器换图动画，并在过渡期间各自冻结旧画面的 `old_mode_blend`、原子提交目标模式，避免静态与视频跨普通/视差互切时旧画面提前硬平移跳变。切换视频时在后台等待新视频首帧就绪（`min_ready_frames: 2`）再开启过渡，过渡完成后释放旧解码流；静态壁纸按原图首帧纹理加载；`scene.pkg` 与网页壁纸不能直接播放。
+- **切换体验**：切换视频、视频与静态互切，都在同一组 EGL 表面内直接播放 9 种着色器换图动画，并在过渡期间各自冻结旧画面的 `old_mode_blend`、原子提交目标模式，避免静态与视频跨普通/视差互切时旧画面提前硬平移跳变。切换视频时在后台等待新视频首帧就绪（`min_ready_frames: 2`）再开启过渡，过渡完成后释放旧解码流；静态壁纸按原图首帧纹理加载；`scene.pkg` 与网页壁纸不能直接播放。
 
 ## 简洁模式
 
@@ -242,20 +242,20 @@ bgpickerctl status       # 检查 niri_connected: true、outputs 与当前引擎
 | 首张／末张 | `Home` / `End` |
 | 放大预览 | 停留在当前卡片 1.5 秒自动展开高分辨率原图预览 |
 | 普通／视差模式切换 | 选择器底部中央的倾斜分段选项 |
-| 选择换图效果 | 底部右侧的 7 种切换效果按钮，全模式共用；下次应用壁纸时生效 |
+| 选择换图效果 | 底部右侧的 9 种切换效果按钮，全模式共用；下次应用壁纸时生效 |
 
 命令行操作示例：
 
 ```bash
 ./bgpicker.sh mode                 # 显示已保存的静态模式
 ./bgpicker.sh mode parallax        # 用当前壁纸启用视差（默认同步开启模糊背景视差）
-./bgpicker.sh mode awww            # 恢复居中填充模式（默认同步关闭模糊背景视差）
+./bgpicker.sh mode normal          # 恢复居中填充模式（默认同步关闭模糊背景视差，兼容 awww 别名）
 ./bgpicker.sh mode toggle
 ./bgpicker.sh transition wave      # 保存共用的换图效果
 ./bgpicker.sh transition           # 查看当前效果及参数
 ./bgpicker.sh backdrop-parallax on # 独立开启模糊背景视差
 ./bgpicker.sh backdrop-parallax off
-./switch_wallpaper.sh ./wallpapers/A.png
+bgpickerctl apply-static ./wallpapers/A.png
 ```
 
 若希望切换前景视差时保留模糊背景当前的视差开关状态，或显式覆盖背景模式，可直接通过 `bgpickerctl` 传入参数：
@@ -266,7 +266,7 @@ bgpickerctl apply-static ./wallpapers/A.png --mode parallax --backdrop off
 bgpickerctl apply-video parallax ./dynamic/demo.mp4 --backdrop keep
 ```
 
-单纯应用新图片而不显式指定 `--mode` 时（如 `./switch_wallpaper.sh ./wallpapers/B.png` 或选择器确认换图），会继续保留用户自定义的“前景 + 后景视差”组合状态。
+单纯应用新图片而不显式指定 `--mode` 时（如 `bgpickerctl apply-static ./wallpapers/B.png` 或选择器确认换图），会继续保留用户自定义的“前景 + 后景视差”组合状态。
 
 默认通过原生 `bgpickerctl picker` 控制面板；若设置 `BGPICKER_USE_QS=1` 回退旧版 Quickshell 面板，原有 `qs ipc` 入口仍保持兼容：
 
@@ -286,7 +286,9 @@ bgpickerctl picker close
 | 波浪 | `wave` | 波浪边缘扫过画面 |
 | 圆形展开 | `grow` | 从指定中心向外展开 |
 | 圆形收拢 | `outer` | 从外侧向中心收拢 |
-| 随机 | `random` | 每次在前五种效果中随机选一种 |
+| 交错斜扫 | `strips` | 7 条水平带 14° 斜边左右交错扫入（带半透明磨砂拖尾） |
+| 斜条拉帘 | `curtain` | 9 条 14° 倾斜竖条上下交错拉开（带半透明磨砂拖尾） |
+| 随机 | `random` | 每次在前七种效果中随机选一种 |
 | 直接 | `none` | 立即更换 |
 
 - **同面平滑模式切换**：普通（居中填充）与视差模式切换时，在同一个 EGL 表面内插值更新采样矩形与平移权重（`modeTransitionMs`，默认 `500` ms），无多渲染器交接闪烁。
@@ -329,7 +331,7 @@ cp -n settings.example.json "${XDG_CONFIG_HOME:-$HOME/.config}/bgpicker/settings
 | `parallax.durationMs` | `350` | `[0, 3000]` 视差列切换动画时长（毫秒） |
 | `parallax.modeTransitionMs` | `500` | `[0, 3000]` 普通／视差模式平滑过渡时长（毫秒）；`0` 为立即切换 |
 | `parallax.maxTextureSize` | `8192` | `[1024, 16384]` 静态壁纸解码最大边长 |
-| `transition.type` | `fade` | `fade` / `wipe` / `wave` / `grow` / `outer` / `random` / `none` |
+| `transition.type` | `fade` | `fade` / `wipe` / `wave` / `grow` / `outer` / `strips` / `curtain` / `random` / `none` |
 | `transition.durationMs` | `800` | `[0, 5000]` 换图过渡时长（毫秒）；`0` 为立即切换 |
 | `transition.fps` | `60` | `[1, 240]` 兼容帧率参数 |
 | `transition.angle` | `45` | `[0, 360]` 斜扫／波浪方向（度） |
@@ -345,7 +347,7 @@ cp -n settings.example.json "${XDG_CONFIG_HOME:-$HOME/.config}/bgpicker/settings
 | `${XDG_STATE_HOME:-~/.local/state}/bgpicker/current_wallpaper` | 上次成功应用的静态原图路径 |
 | `${XDG_STATE_HOME:-~/.local/state}/bgpicker/engine` | `full`／`simple`／`video`／`layered`（默认 `full`） |
 | `${XDG_STATE_HOME:-~/.local/state}/bgpicker/layered-wallpaper` | 上次成功应用的分层场景目录 |
-| `${XDG_STATE_HOME:-~/.local/state}/bgpicker/mode` | 完整模式静态偏好：`awww`／`parallax` |
+| `${XDG_STATE_HOME:-~/.local/state}/bgpicker/mode` | 完整模式静态偏好：`normal`／`parallax`（兼容旧 `awww`） |
 | `${XDG_STATE_HOME:-~/.local/state}/bgpicker/backdrop_parallax` | 模糊背景视差开关：`on`／`off` |
 | `${XDG_STATE_HOME:-~/.local/state}/bgpicker/video-wallpaper`、`video-mode` | 上次视频路径及 `normal`／`parallax` 模式 |
 | `${XDG_STATE_HOME:-~/.local/state}/bgpicker/startup_placeholder`、`placeholder_cache` | 开机垫图与高分辨率缓存开关（默认 `on`） |
@@ -371,21 +373,20 @@ cp -n settings.example.json "${XDG_CONFIG_HOME:-$HOME/.config}/bgpicker/settings
 ## 目录结构与开发验证
 
 - **`crates/bgpicker-core`**：XDG 路径与原子状态读写、配置规范化与随机效果解析、视差/几何数学、`niri` IPC 客户端、守护进程与选择器 JSON IPC 协议、媒体目录扫描与缩略图/垫图/`BGPX` 位图缓存工具。
-- **`crates/bgpicker-gfx`**：`smithay-client-toolkit` + `wayland-egl` + `glow` 双层渲染器（`bgpicker:wallpaper` / `bgpicker:backdrop`）、`splash` 进程内 pre-EGL `wl_shm` 开机垫图与无闪烁交接、换图着色器（`fade`/`wipe`/`wave`/`grow`/`outer`，含跨模式旧画面 `old_mode_blend` 冻结）、图像空间缓存 3-pass `DualKawaseBlur` 与 `WaitPresented` 上屏同步。
+- **`crates/bgpicker-gfx`**：`smithay-client-toolkit` + `wayland-egl` + `glow` 双层渲染器（`bgpicker:wallpaper` / `bgpicker:backdrop`）、`splash` 进程内 pre-EGL `wl_shm` 开机垫图与无闪烁交接、换图着色器（`fade`/`wipe`/`wave`/`grow`/`outer`/`strips`/`curtain`，含跨模式旧画面 `old_mode_blend` 冻结）、图像空间缓存 3-pass `DualKawaseBlur` 与 `WaitPresented` 上屏同步。
 - **`crates/bgpicker-video`**：基于 FFmpeg C FFI（`ffi/ffmpeg_shim.c`）的异步视频解码线程与三缓冲帧池，支持按当前渲染 GPU 自动匹配硬解优先级（NVIDIA EGL 优先 `CUDA`/`NVDEC` -> `VA-API`，核显/Mesa 优先 `VA-API` -> `CUDA`）、帧步调控制、双帧预热与首 4 帧背景预热。
 - **`crates/bgpicker-splash`**：兼容独立轻量 `wl_shm` 垫图 CLI（共享 `bgpicker-core` 的 `memfd`/`BGPX` 缓冲逻辑），支持 `--daemon` / `--ready-fd` 及 `BGPICKER_SPLASH` 覆盖测试。
 - **`crates/bgpicker-daemon`**：单线程序列化 Actor 状态机、`bgpicker-daemon` 守护进程与 `bgpickerctl` CLI、`inotify` 配置监听与按需选择器拉起。
 - **`crates/bgpicker-picker`**：纯 Rust 原生 Wayland 覆盖层面板（`bgpicker:overlay`）：`state.rs` 状态机与弹簧/三次缓动动画、`render.rs` 单通道 SDF 圆角倾斜卡片与控件着色器、`text.rs` 惰性零拷贝 `swash` + `mmap` HiDPI 中英文字形图集、`thumbs.rs` 有界异步 LRU 缩略图与 1.5s 原图放大缓存、`wayland.rs`/`ipc.rs` 单实例事件循环与守护进程桥接。
-- **部署与兼容脚本**：`deploy.sh` 与 `uninstall.sh` 负责新机器从零部署与彻底清除；`shell.qml`、`BgPicker.qml`、`Carousel.qml`、`CarouselMedia.js`、`SkewSelector.qml`、`WallpaperTransitions.js` 保留作为 `BGPICKER_USE_QS=1` 回退前端；`bgpicker.sh`、`bgpicker_stats.sh`、`wallpaper_engine.sh`、`switch_wallpaper.sh`、`picker_action.sh`、`backdrop_parallax.sh`、`backdrop_awww.sh`、`simple_wallpaper.sh` 代理到 `bgpickerctl` 或管理简洁模式。
+- **脚本与归档（`legacy/`）**：`deploy.sh` 与 `uninstall.sh` 负责新机器从零部署与彻底清除；`bgpicker.sh`、`bgpicker_stats.sh`、`simple_wallpaper.sh` 与 `prepare_wallpaper.sh` 提供便捷 CLI、资源监控及双 `swaybg` 简洁模式支持；早期 QML 前端（`legacy/qml/`）、Qt6 原生插件（`legacy/native/`）、`.qsb` 着色器（`legacy/shaders/`）与旧 Python 脚本（`legacy/python/`）均已归档至 `legacy/`（设置 `BGPICKER_USE_QS=1` 时仍可回退启动 `legacy/qml/`）。
 
 本地验证命令：
 
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-bash -n deploy.sh uninstall.sh bgpicker.sh bgpicker_stats.sh picker_action.sh wallpaper_engine.sh simple_wallpaper.sh prepare_wallpaper.sh switch_wallpaper.sh backdrop_awww.sh backdrop_parallax.sh
+bash -n deploy.sh uninstall.sh bgpicker.sh bgpicker_stats.sh simple_wallpaper.sh prepare_wallpaper.sh
 python3 -m unittest discover -s tests -v
-QT_QPA_PLATFORM=offscreen /usr/lib/qt6/bin/qmltestrunner -input tests/qml
 ```
 
 详细版本演进与各阶段优化记录见 `UPDATES.md`。

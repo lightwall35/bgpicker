@@ -52,7 +52,12 @@ fn transition_spec_and_settings_bounds() {
     assert_eq!(TransitionEffect::from_name("grow").shader_kind(), 3);
     assert_eq!(TransitionEffect::from_name("outer").shader_kind(), 4);
     assert_eq!(TransitionEffect::from_name("none").shader_kind(), 5);
+    assert_eq!(TransitionEffect::from_name("strips").shader_kind(), 6);
+    assert_eq!(TransitionEffect::from_name("curtain").shader_kind(), 7);
     assert_eq!(TransitionEffect::from_name("unknown").shader_kind(), 0);
+    assert!(TransitionEffect::Strips.uses_linear_progress());
+    assert!(TransitionEffect::Curtain.uses_linear_progress());
+    assert!(!TransitionEffect::Fade.uses_linear_progress());
 
     let clamped = TransitionSpec {
         effect: TransitionEffect::Wave,

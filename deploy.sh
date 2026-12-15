@@ -222,7 +222,7 @@ text = re.sub(
 legacy_patterns = [
     r'^[ \t]*//壁纸开机独立垫图守护进程[^\n]*\n?',
     r'^[ \t]*//壁纸守护进程\s*\n(?=[ \t]*spawn-at-startup\s+"[^"]*(?:bgpicker|wallpaper_engine\.sh))',
-    r'^[ \t]*spawn-at-startup\s+"[^"]*(?:bgpicker-splash|bgpickerctl|wallpaper_engine\.sh|bgpicker/shell\.qml)[^\n]*\n?',
+    r'^[ \t]*spawn-at-startup\s+"[^"]*(?:bgpicker-splash|bgpickerctl|wallpaper_engine\.sh|bgpicker/(?:legacy/qml/)?shell\.qml)[^\n]*\n?',
     r'^[ \t]*spawn-at-startup\s+"qs"\s+"-p"\s+"[^"]*bgpicker[^"]*"[^\n]*\n?',
 ]
 for pat in legacy_patterns:

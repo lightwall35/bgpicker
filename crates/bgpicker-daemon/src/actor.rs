@@ -638,7 +638,7 @@ impl ActorRunner {
                         if wp.is_file() {
                             return self.cmd_apply_static(
                                 &wp,
-                                Some(WallpaperMode::Awww),
+                                Some(WallpaperMode::Normal),
                                 true,
                                 EngineKind::Simple,
                                 BackdropOverride::Keep,
@@ -667,7 +667,7 @@ impl ActorRunner {
                     if wp.is_file() {
                         return self.cmd_apply_static(
                             &wp,
-                            Some(WallpaperMode::Awww),
+                            Some(WallpaperMode::Normal),
                             true,
                             EngineKind::Simple,
                             BackdropOverride::Keep,
@@ -857,7 +857,7 @@ impl ActorRunner {
                         if wp.is_file() {
                             return self.cmd_apply_static(
                                 &wp,
-                                Some(WallpaperMode::Awww),
+                                Some(WallpaperMode::Normal),
                                 !seeded,
                                 EngineKind::Simple,
                                 BackdropOverride::Keep,
@@ -905,7 +905,7 @@ impl ActorRunner {
                     if wp.is_file() {
                         return self.cmd_apply_static(
                             &wp,
-                            Some(WallpaperMode::Awww),
+                            Some(WallpaperMode::Normal),
                             true,
                             EngineKind::Simple,
                             BackdropOverride::Keep,
@@ -957,7 +957,7 @@ impl ActorRunner {
         });
 
         let target_mode = match target_engine {
-            EngineKind::Simple => WallpaperMode::Awww,
+            EngineKind::Simple => WallpaperMode::Normal,
             EngineKind::Full => requested_mode.unwrap_or(self.state.mode),
             EngineKind::Video | EngineKind::Layered => return Err("internal error: non-static engine in apply_static".into()),
         };
@@ -1024,7 +1024,7 @@ impl ActorRunner {
             return Err("BgPicker: mode changes require the full engine".into());
         }
         let target_mode = match action {
-            ModeAction::Awww => WallpaperMode::Awww,
+            ModeAction::Normal => WallpaperMode::Normal,
             ModeAction::Parallax => WallpaperMode::Parallax,
             ModeAction::Toggle => self.state.mode.toggled(),
         };
@@ -1418,7 +1418,7 @@ impl ActorRunner {
                 let wp = self.static_wallpaper_for_switch()?;
                 self.cmd_apply_static(
                     &wp,
-                    Some(WallpaperMode::Awww),
+                    Some(WallpaperMode::Normal),
                     true,
                     EngineKind::Simple,
                     BackdropOverride::Keep,

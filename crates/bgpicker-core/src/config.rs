@@ -34,22 +34,33 @@ pub enum TransitionType {
     Wave,
     Grow,
     Outer,
+    Strips,
+    Curtain,
     Random,
     None,
 }
 
 impl TransitionType {
     /// All concrete animated effects eligible for `"random"` selection.
-    pub const CONCRETE_EFFECTS: [Self; 5] =
-        [Self::Fade, Self::Wipe, Self::Wave, Self::Grow, Self::Outer];
-
-    /// All valid user-facing choices in UI order.
-    pub const ALL: [Self; 7] = [
+    pub const CONCRETE_EFFECTS: [Self; 7] = [
         Self::Fade,
         Self::Wipe,
         Self::Wave,
         Self::Grow,
         Self::Outer,
+        Self::Strips,
+        Self::Curtain,
+    ];
+
+    /// All valid user-facing choices in UI order.
+    pub const ALL: [Self; 9] = [
+        Self::Fade,
+        Self::Wipe,
+        Self::Wave,
+        Self::Grow,
+        Self::Outer,
+        Self::Strips,
+        Self::Curtain,
         Self::Random,
         Self::None,
     ];
@@ -62,6 +73,8 @@ impl TransitionType {
             Self::Wave => "wave",
             Self::Grow => "grow",
             Self::Outer => "outer",
+            Self::Strips => "strips",
+            Self::Curtain => "curtain",
             Self::Random => "random",
             Self::None => "none",
         }
@@ -76,6 +89,8 @@ impl TransitionType {
             Self::Grow => 3,
             Self::Outer => 4,
             Self::None => 5,
+            Self::Strips => 6,
+            Self::Curtain => 7,
         }
     }
 }
@@ -90,6 +105,8 @@ impl FromStr for TransitionType {
             "wave" => Ok(Self::Wave),
             "grow" => Ok(Self::Grow),
             "outer" => Ok(Self::Outer),
+            "strips" => Ok(Self::Strips),
+            "curtain" => Ok(Self::Curtain),
             "random" => Ok(Self::Random),
             "none" => Ok(Self::None),
             other => Err(ConfigError::InvalidTransitionType(other.to_string())),
@@ -111,7 +128,7 @@ pub struct TransitionChoice {
 }
 
 /// Transition choice table matching `WallpaperTransitions.js`.
-pub const TRANSITION_CHOICES: [TransitionChoice; 7] = [
+pub const TRANSITION_CHOICES: [TransitionChoice; 9] = [
     TransitionChoice {
         value: TransitionType::Fade,
         label: "淡化",
@@ -131,6 +148,14 @@ pub const TRANSITION_CHOICES: [TransitionChoice; 7] = [
     TransitionChoice {
         value: TransitionType::Outer,
         label: "圆形收拢",
+    },
+    TransitionChoice {
+        value: TransitionType::Strips,
+        label: "交错斜扫",
+    },
+    TransitionChoice {
+        value: TransitionType::Curtain,
+        label: "斜条拉帘",
     },
     TransitionChoice {
         value: TransitionType::Random,
@@ -218,8 +243,8 @@ pub struct ResolvedTransition {
 }
 
 impl ResolvedTransition {
-    /// Builds CLI-compatible transition flags matching `wallpaper_settings.awww_args`.
-    pub fn awww_args(&self) -> Vec<String> {
+    /// Builds CLI-compatible transition flags for legacy transition parameter consumers.
+    pub fn cli_args(&self) -> Vec<String> {
         let [x, y] = self.position;
         let [wave_w, wave_h] = self.wave;
         vec![

@@ -549,7 +549,12 @@ impl TransitionTiming {
     fn progress(self, now: Instant) -> f32 {
         let elapsed = now.saturating_duration_since(self.started).as_secs_f32();
         let duration = self.spec.duration_ms as f32 / 1000.0;
-        ease_transition_bezier((elapsed / duration).min(1.0))
+        let raw = (elapsed / duration).clamp(0.0, 1.0);
+        if self.spec.effect.uses_linear_progress() {
+            raw
+        } else {
+            ease_transition_bezier(raw)
+        }
     }
 }
 

@@ -33,6 +33,8 @@ pub fn to_gfx_transition(t: ResolvedTransition) -> TransitionSpec {
         bgpicker_core::TransitionType::Wave => TransitionEffect::Wave,
         bgpicker_core::TransitionType::Grow => TransitionEffect::Grow,
         bgpicker_core::TransitionType::Outer => TransitionEffect::Outer,
+        bgpicker_core::TransitionType::Strips => TransitionEffect::Strips,
+        bgpicker_core::TransitionType::Curtain => TransitionEffect::Curtain,
         bgpicker_core::TransitionType::None => TransitionEffect::None,
     };
     TransitionSpec {

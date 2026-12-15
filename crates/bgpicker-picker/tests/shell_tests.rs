@@ -444,7 +444,7 @@ fn wayland_scroll_sign_and_key_mapping_match_picker_ui() {
 fn resolve_mode_toggle_job_dispatches_video_vs_static_correctly() {
     let base = DaemonStateSnapshot {
         engine: EngineKind::Video,
-        wallpaper_mode: WallpaperMode::Awww,
+        wallpaper_mode: WallpaperMode::Normal,
         video_mode: VideoMode::Parallax,
         transition_type: TransitionType::Fade,
         current_wallpaper: "/wallpapers/img.jpg".into(),
@@ -520,7 +520,7 @@ fn resolve_mode_toggle_job_dispatches_video_vs_static_correctly() {
         resolve_mode_toggle_job(Page::Static, &simple_static),
         Some(DaemonMutationJob::ApplyStatic {
             path: PathBuf::from("/wallpapers/img.jpg"),
-            mode: Some(WallpaperMode::Awww),
+            mode: Some(WallpaperMode::Normal),
         })
     );
 
