@@ -1,0 +1,71 @@
+# bgpicker global configuration (~/.config/bgpicker/config.toml)
+# Daemon and CLI NEVER overwrite this file; interactive selections live in ~/.local/state/bgpicker/.
+# Edits are hot-reloaded automatically via inotify.
+
+[paths]
+# Custom wallpaper directories (supports ~ or $HOME). Defaults to <project_dir>/{wallpapers,dynamic,layered}.
+# wallpapers_dir = "~/Pictures/Wallpapers"
+# videos_dir = "~/Videos/Wallpapers"
+# layered_dir = "~/Pictures/LayeredWallpapers"
+
+[parallax]
+zoom = 1.12
+column_span = 6
+duration_ms = 350
+mode_transition_ms = 500
+transition_ms = 350
+max_texture_size = 8192
+
+[blur]
+passes = 3
+offset = 1.25
+saturation = 1.12
+brightness = -0.04
+compat_size = "1920x1080"
+compat_sigma = 20.0
+
+[transition]
+# Supported: fade | wipe | wave | grow | outer | strips | curtain | random | none
+# type = "fade"
+duration_ms = 800
+fps = 60
+angle = 45.0
+position = [0.500, 0.500]
+wave = [20.0, 20.0]
+random_pool = ["fade", "wipe", "wave", "grow", "outer", "strips", "curtain"]
+
+[picker]
+# carousel_mode: "wrap" (infinite loop) | "standard" (bounded)
+carousel_mode = "wrap"
+overlay_opacity = 0.80
+corner_radius = 12.0
+item_width = 300.0
+item_height = 420.0
+border_width = 0.0
+skew_factor = -0.35
+selected_scale = 1.08
+base_scale = 0.75
+expand_selected = false
+expand_multiplier = 1.20
+enable_hold_expand = true
+hold_expand_ratio = 0.35
+hold_delay_s = 1.50
+page_travel = 180.0
+wheel_threshold = 40.0
+
+[video]
+# Supported: auto | cuda-first | cuda | vaapi | software (BGPICKER_VIDEO_HW env overrides)
+hw_accel = "auto"
+buffer_pool_size = 8
+sw_threads = 0
+
+[startup]
+# Optional boot defaults (state files created via `bgpickerctl` take precedence)
+# placeholder = true
+# placeholder_cache = true
+# backdrop_parallax = true
+
+[hooks]
+# Optional shell command run in background after a wallpaper is applied.
+# Available env vars: BGPICKER_MEDIA_PATH, BGPICKER_MODE, BGPICKER_ENGINE, BGPICKER_KIND
+# on_apply = "notify-send 'Wallpaper applied' \"$BGPICKER_MEDIA_PATH\""

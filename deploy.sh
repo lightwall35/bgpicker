@@ -291,7 +291,10 @@ fi
 run_or_dry mkdir -p "$SCRIPT_DIR/wallpapers" "$SCRIPT_DIR/dynamic" "$SCRIPT_DIR/layered"
 CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/bgpicker"
 run_or_dry mkdir -p "$CFG_DIR"
-if [[ -f "$SCRIPT_DIR/settings.example.json" && ! -f "$CFG_DIR/settings.json" ]]; then
+if [[ -f "$SCRIPT_DIR/config.example.toml" && ! -f "$CFG_DIR/config.toml" && ! -f "$CFG_DIR/settings.json" ]]; then
+    run_or_dry cp -n "$SCRIPT_DIR/config.example.toml" "$CFG_DIR/config.toml"
+    log "initialized default config at $CFG_DIR/config.toml"
+elif [[ -f "$SCRIPT_DIR/settings.example.json" && ! -f "$CFG_DIR/config.toml" && ! -f "$CFG_DIR/settings.json" ]]; then
     run_or_dry cp -n "$SCRIPT_DIR/settings.example.json" "$CFG_DIR/settings.json"
     log "initialized default config at $CFG_DIR/settings.json"
 fi

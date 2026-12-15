@@ -11,17 +11,21 @@ use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::str::FromStr;
 
-/// Errors returned while reading, validating, or persisting `settings.json`.
+/// Errors returned while reading, validating, or persisting config/settings.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("invalid JSON in settings.json: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("invalid TOML in config.toml: {0}")]
+    Toml(#[from] toml::de::Error),
     #[error("settings.json must contain a JSON object")]
     NotAnObject,
     #[error("unknown transition type: {0}")]
     InvalidTransitionType(String),
+    #[error("config file already exists: {0}")]
+    AlreadyExists(std::path::PathBuf),
 }
 
 /// Supported transition effect types.
@@ -367,17 +371,22 @@ pub fn resolve_transition(config: &Value, instant: bool) -> ResolvedTransition {
     resolve_transition_with_rng(config, instant, &mut rng)
 }
 
-/// Resolves a single concrete transition snapshot using a caller-supplied RNG.
-pub fn resolve_transition_with_rng<R: Rng + ?Sized>(
-    config: &Value,
+/// Resolves a single concrete transition snapshot from normalized settings + optional random pool.
+pub fn resolve_transition_settings_with_rng<R: Rng + ?Sized>(
+    normalized: TransitionSettings,
+    random_pool: &[TransitionType],
     instant: bool,
     rng: &mut R,
 ) -> ResolvedTransition {
-    let normalized = normalize_transition(config);
     let selected_type = normalized.transition_type;
+    let pool: &[TransitionType] = if random_pool.is_empty() {
+        &TransitionType::CONCRETE_EFFECTS
+    } else {
+        random_pool
+    };
     let mut resolved_type = if selected_type == TransitionType::Random {
-        let idx = rng.gen_range(0..TransitionType::CONCRETE_EFFECTS.len());
-        TransitionType::CONCRETE_EFFECTS[idx]
+        let idx = rng.gen_range(0..pool.len());
+        pool[idx]
     } else {
         selected_type
     };
@@ -396,6 +405,20 @@ pub fn resolve_transition_with_rng<R: Rng + ?Sized>(
         selected_type,
         mode_switch: None,
     }
+}
+
+/// Resolves a single concrete transition snapshot using a caller-supplied RNG.
+pub fn resolve_transition_with_rng<R: Rng + ?Sized>(
+    config: &Value,
+    instant: bool,
+    rng: &mut R,
+) -> ResolvedTransition {
+    resolve_transition_settings_with_rng(
+        normalize_transition(config),
+        &TransitionType::CONCRETE_EFFECTS,
+        instant,
+        rng,
+    )
 }
 
 /// Reads `settings.json` as a raw JSON object (`{}` if missing).

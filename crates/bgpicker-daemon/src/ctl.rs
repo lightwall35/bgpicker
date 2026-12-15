@@ -11,9 +11,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bgpicker_core::{
-    is_placeholder_pid_alive, is_splash_lock_held, list_videos_sorted, prepare_startup_placeholder,
-    record_placeholder_pid, resolve_layered_preview_image, resolve_startup_placeholders,
-    retire_startup_placeholders, write_splash_bin_from_packed,
+    check_toml_warnings, effective_transition_type, init_config_file, is_placeholder_pid_alive,
+    is_splash_lock_held, list_videos_sorted, load_persisted_with_startup,
+    prepare_startup_placeholder, record_placeholder_pid, resolve_layered_preview_image_in,
+    resolve_startup_placeholders, retire_startup_placeholders, write_splash_bin_from_packed,
+    GlobalConfig,
 };
 use bgpicker_core::config::TransitionType;
 use bgpicker_core::paths::{atomic_write_text, BgPickerPaths, EngineKind, PersistedState};
@@ -118,6 +120,9 @@ pub enum CtlCommand {
     Transition {
         transition_type: Option<TransitionType>,
     },
+    Config {
+        action: ConfigAction,
+    },
     ReloadSettings,
     Catalog {
         images: Option<PathBuf>,
@@ -139,6 +144,14 @@ pub enum VideoSubcommand {
     Normal { path: Option<PathBuf> },
     Parallax { path: Option<PathBuf> },
     Next,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigAction {
+    Path,
+    Init { force: bool },
+    Check,
+    Dump { json: bool },
 }
 
 /// Parses `bgpickerctl` CLI arguments into global options + typed command.
@@ -264,6 +277,7 @@ where
             }
             _ => return Err("usage: bgpickerctl transition [fade|wipe|wave|grow|outer|strips|curtain|random|none]".into()),
         },
+        "config" => parse_config(rest)?,
         "reload-settings" => {
             ensure_no_extra(sub, rest)?;
             CtlCommand::ReloadSettings
@@ -657,6 +671,58 @@ fn parse_clear_cache(rest: &[String]) -> Result<CtlCommand, String> {
     Ok(CtlCommand::ClearCache { deep, picker, disk })
 }
 
+fn parse_config(rest: &[String]) -> Result<CtlCommand, String> {
+    let Some((first, tail)) = rest.split_first() else {
+        return Ok(CtlCommand::Config {
+            action: ConfigAction::Path,
+        });
+    };
+    let action = match first.as_str() {
+        "path" => {
+            ensure_no_extra("config path", tail)?;
+            ConfigAction::Path
+        }
+        "init" => {
+            let mut force = false;
+            for arg in tail {
+                match arg.as_str() {
+                    "--force" | "-f" => force = true,
+                    other => {
+                        return Err(format!(
+                            "unknown flag '{other}' for config init (expected --force)"
+                        ))
+                    }
+                }
+            }
+            ConfigAction::Init { force }
+        }
+        "check" => {
+            ensure_no_extra("config check", tail)?;
+            ConfigAction::Check
+        }
+        "dump" => {
+            let mut json = false;
+            for arg in tail {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    other => {
+                        return Err(format!(
+                            "unknown flag '{other}' for config dump (expected --json)"
+                        ))
+                    }
+                }
+            }
+            ConfigAction::Dump { json }
+        }
+        other => {
+            return Err(format!(
+                "unknown config subcommand '{other}' (expected path|init|check|dump)"
+            ))
+        }
+    };
+    Ok(CtlCommand::Config { action })
+}
+
 pub fn usage_text() -> String {
     "\
 Usage: bgpickerctl [--socket PATH] [--project-dir DIR] <command>
@@ -676,6 +742,7 @@ Commands:
   video [status|normal|parallax [path]|next] [--keep-backdrop | --backdrop <on|off|keep>]
   engine [status|full|simple|video|layered|toggle]
   transition [fade|wipe|wave|grow|outer|strips|curtain|random|none]
+  config {path|init [--force]|check|dump [--json]}
   reload-settings
   catalog [--images <dir>] [--videos <dir>]
   picker {toggle|open|close|next|prev}
@@ -702,7 +769,8 @@ pub fn execute(global: CtlGlobalOpts, cmd: CtlCommand) -> Result<Option<String>,
             Ok(Some("bgpicker daemon started.".into()))
         }
         CtlCommand::Startup => {
-            let persisted = PersistedState::load(&paths);
+            let cfg = GlobalConfig::load_from_paths(&paths).unwrap_or_default();
+            let persisted = load_persisted_with_startup(&paths, &cfg.startup);
             if persisted.engine == EngineKind::Simple {
                 cleanup_stale_startup_placeholders(&paths);
                 close_picker_best_effort(&paths);
@@ -821,9 +889,15 @@ pub fn execute(global: CtlGlobalOpts, cmd: CtlCommand) -> Result<Option<String>,
         }
         CtlCommand::ApplyLayered(path) => {
             let current = current_engine_state(&client, &paths)?;
-            let path = absolutize(&path)?;
+            let cfg = GlobalConfig::load_from_paths(&paths).unwrap_or_default();
+            let layered_dir = cfg.media_dirs(&paths, &project_dir).layered_dir;
+            let resolved_input = if path.is_absolute() || path.exists() {
+                absolutize(&path)?
+            } else {
+                path
+            };
             // Validate before launching or handing off a live wallpaper engine.
-            let path = crate::layered::Scene::load_for_project(&project_dir, &path)?.path;
+            let path = crate::layered::Scene::load_for_project(&project_dir, &layered_dir, &resolved_input)?.path;
             ensure_daemon_live(&client, &paths, &project_dir, true)?;
             call_checked(&client, &Request::ApplyLayered { path, only_if_active: false })?;
             if current != EngineKind::Layered {
@@ -899,25 +973,27 @@ pub fn execute(global: CtlGlobalOpts, cmd: CtlCommand) -> Result<Option<String>,
             }
         }
         CtlCommand::StartupPlaceholder { action } => {
+            let cfg = GlobalConfig::load_from_paths(&paths).unwrap_or_default();
             execute_on_off_option(
                 &client,
                 action,
                 &paths.startup_placeholder_file(),
-                PersistedState::load(&paths).startup_placeholder,
+                load_persisted_with_startup(&paths, &cfg.startup).startup_placeholder,
                 |st| st.startup_placeholder,
                 |a| Request::StartupPlaceholder { action: a },
             )
         }
         CtlCommand::PlaceholderCache { action } => {
+            let cfg = GlobalConfig::load_from_paths(&paths).unwrap_or_default();
             let res = execute_on_off_option(
                 &client,
                 action,
                 &paths.placeholder_cache_file(),
-                PersistedState::load(&paths).placeholder_cache,
+                load_persisted_with_startup(&paths, &cfg.startup).placeholder_cache,
                 |st| st.placeholder_cache,
                 |a| Request::PlaceholderCache { action: a },
             )?;
-            let persisted = PersistedState::load(&paths);
+            let persisted = load_persisted_with_startup(&paths, &cfg.startup);
             if action.is_some() && persisted.placeholder_cache {
                 warm_placeholder_caches_best_effort(&paths, &project_dir, &persisted);
             }
@@ -1000,9 +1076,11 @@ pub fn execute(global: CtlGlobalOpts, cmd: CtlCommand) -> Result<Option<String>,
                     Ok(None)
                 }
                 VideoSubcommand::Next => {
-                    let files = list_videos_sorted(&project_dir.join("dynamic"));
+                    let cfg = GlobalConfig::load_from_paths(&paths).unwrap_or_default();
+                    let videos_dir = cfg.media_dirs(&paths, &project_dir).videos_dir;
+                    let files = list_videos_sorted(&videos_dir);
                     if files.is_empty() {
-                        return Err("BgPicker: no videos found in dynamic/".into());
+                        return Err(format!("BgPicker: no videos found in {}", videos_dir.display()));
                     }
                     let st = fetch_status(&client)?;
                     let current = st.current_video.and_then(|p| fs::canonicalize(&p).ok().or(Some(p)));
@@ -1112,6 +1190,7 @@ pub fn execute(global: CtlGlobalOpts, cmd: CtlCommand) -> Result<Option<String>,
                 }
             }
         }
+        CtlCommand::Config { action } => execute_config_cmd(&paths, &project_dir, action),
         CtlCommand::ReloadSettings => {
             ensure_daemon_live(&client, &paths, &project_dir, false)?;
             call_checked(&client, &Request::ReloadSettings)?;
@@ -1506,10 +1585,12 @@ fn resolve_current_wallpaper(
     } else {
         PersistedState::load(paths).current_wallpaper
     };
+    let cfg = GlobalConfig::load_from_paths(paths).unwrap_or_default();
+    let layered_dir = cfg.media_dirs(paths, project_dir).layered_dir;
     let wp = candidate
         .filter(|p| p.is_file())
         .or_else(|| PersistedState::load(paths).layered_wallpaper
-            .as_deref().and_then(|p| crate::layered::Scene::load_for_project(project_dir, p).ok())
+            .as_deref().and_then(|p| crate::layered::Scene::load_for_project(project_dir, &layered_dir, p).ok())
             .map(|s| s.preview))
         .ok_or_else(|| "BgPicker: select a wallpaper first".to_string())?;
     fs::canonicalize(&wp)
@@ -1621,6 +1702,8 @@ fn warm_placeholder_caches_best_effort(
     project_dir: &Path,
     persisted: &PersistedState,
 ) {
+    let cfg = GlobalConfig::load_from_paths(paths).unwrap_or_default();
+    let dirs = cfg.media_dirs(paths, project_dir);
     let mut fg_static_jpg = None;
     if let Some(ref wp) = persisted.current_wallpaper {
         if wp.is_file() {
@@ -1632,7 +1715,7 @@ fn warm_placeholder_caches_best_effort(
         .as_ref()
         .filter(|p| p.is_file())
         .cloned()
-        .or_else(|| list_videos_sorted(&project_dir.join("dynamic")).into_iter().next());
+        .or_else(|| list_videos_sorted(&dirs.videos_dir).into_iter().next());
     let mut fg_video_jpg = None;
     if let Some(vid) = video {
         fg_video_jpg = prepare_startup_placeholder(&vid, &paths.cache_dir, true).ok();
@@ -1640,7 +1723,9 @@ fn warm_placeholder_caches_best_effort(
 
     let mut fg_layered_jpg = None;
     if persisted.engine == EngineKind::Layered {
-        if let Some(preview) = resolve_layered_preview_image(project_dir, persisted) {
+        if let Some(preview) =
+            resolve_layered_preview_image_in(&dirs.layered_dir, project_dir, persisted)
+        {
             fg_layered_jpg = prepare_startup_placeholder(&preview, &paths.cache_dir, false)
                 .ok()
                 .or(Some(preview));
@@ -2199,5 +2284,148 @@ fn format_bytes_human(bytes: u64) -> String {
         format!("{:.0} KiB", b / KIB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+fn execute_config_cmd(
+    paths: &BgPickerPaths,
+    project_dir: &Path,
+    action: ConfigAction,
+) -> Result<Option<String>, String> {
+    let config_path = paths.config_file();
+    let legacy_path = paths.settings_file();
+    let state_transition = paths.transition_state_file();
+
+    match action {
+        ConfigAction::Path => {
+            let active = if config_path.is_file() {
+                format!("config.toml ({})", config_path.display())
+            } else if legacy_path.is_file() {
+                format!("settings.json fallback ({})", legacy_path.display())
+            } else {
+                "built-in defaults (no config file present)".to_string()
+            };
+            Ok(Some(format!(
+                "config_file: {}\nlegacy_file: {}\ntransition_state: {}\nactive_source: {}",
+                config_path.display(),
+                legacy_path.display(),
+                state_transition.display(),
+                active,
+            )))
+        }
+        ConfigAction::Init { force } => {
+            let (written, migrated) =
+                init_config_file(paths, force).map_err(|e| e.to_string())?;
+            let msg = if migrated {
+                format!(
+                    "Initialized {} (imported settings from {})",
+                    written.display(),
+                    legacy_path.display()
+                )
+            } else {
+                format!("Initialized {}", written.display())
+            };
+            Ok(Some(msg))
+        }
+        ConfigAction::Check => {
+            if config_path.is_file() {
+                let raw = fs::read_to_string(&config_path).map_err(|e| e.to_string())?;
+                let warnings = check_toml_warnings(&raw).map_err(|e| e.to_string())?;
+                if warnings.is_empty() {
+                    return Ok(Some(format!("ok: {} (valid)", config_path.display())));
+                }
+                let mut out = format!(
+                    "ok with {} warning(s): {}",
+                    warnings.len(),
+                    config_path.display()
+                );
+                for w in warnings {
+                    out.push_str(&format!("\n  warning: {w}"));
+                }
+                return Ok(Some(out));
+            }
+            if legacy_path.is_file() {
+                let _ = bgpicker_core::read_settings_json(&legacy_path)
+                    .map_err(|e| e.to_string())?;
+                return Ok(Some(format!(
+                    "ok: using legacy {} (run 'bgpickerctl config init' to migrate)",
+                    legacy_path.display()
+                )));
+            }
+            Ok(Some(format!(
+                "ok: using built-in defaults (run 'bgpickerctl config init' to create {})",
+                config_path.display()
+            )))
+        }
+        ConfigAction::Dump { json } => {
+            let cfg = GlobalConfig::load_from_paths(paths).map_err(|e| e.to_string())?;
+            let effective_t = effective_transition_type(paths, &cfg);
+            if !json {
+                return Ok(Some(cfg.to_effective_toml(effective_t)));
+            }
+            let dirs = cfg.media_dirs(paths, project_dir);
+            let pool: Vec<&str> = cfg.random_pool.iter().map(|t| t.as_str()).collect();
+            let payload = serde_json::json!({
+                "source": cfg.source.as_label(),
+                "paths": {
+                    "wallpapers_dir": dirs.wallpapers_dir,
+                    "videos_dir": dirs.videos_dir,
+                    "layered_dir": dirs.layered_dir,
+                },
+                "parallax": cfg.parallax,
+                "blur": {
+                    "passes": cfg.blur.passes,
+                    "offset": cfg.blur.offset,
+                    "saturation": cfg.blur.saturation,
+                    "brightness": cfg.blur.brightness,
+                    "compat_size": cfg.blur.compat_size,
+                    "compat_sigma": cfg.blur.compat_sigma,
+                },
+                "transition": {
+                    "type": effective_t.as_str(),
+                    "configured_type": cfg.configured_transition_type.map(|t| t.as_str()),
+                    "duration_ms": cfg.transition.duration_ms,
+                    "fps": cfg.transition.fps,
+                    "angle": cfg.transition.angle,
+                    "position": cfg.transition.position,
+                    "wave": cfg.transition.wave,
+                    "random_pool": pool,
+                },
+                "picker": {
+                    "carousel_mode": cfg.picker.carousel_mode,
+                    "overlay_opacity": cfg.picker.overlay_opacity,
+                    "corner_radius": cfg.picker.corner_radius,
+                    "item_width": cfg.picker.item_width,
+                    "item_height": cfg.picker.item_height,
+                    "border_width": cfg.picker.border_width,
+                    "skew_factor": cfg.picker.skew_factor,
+                    "selected_scale": cfg.picker.selected_scale,
+                    "base_scale": cfg.picker.base_scale,
+                    "expand_selected": cfg.picker.expand_selected,
+                    "expand_multiplier": cfg.picker.expand_multiplier,
+                    "enable_hold_expand": cfg.picker.enable_hold_expand,
+                    "hold_expand_ratio": cfg.picker.hold_expand_ratio,
+                    "hold_delay_s": cfg.picker.hold_delay_s,
+                    "page_travel": cfg.picker.page_travel,
+                    "wheel_threshold": cfg.picker.wheel_threshold,
+                },
+                "video": {
+                    "hw_accel": cfg.video.hw_accel.as_str(),
+                    "buffer_pool_size": cfg.video.buffer_pool_size,
+                    "sw_threads": cfg.video.sw_threads,
+                },
+                "startup": {
+                    "placeholder": cfg.startup.placeholder,
+                    "placeholder_cache": cfg.startup.placeholder_cache,
+                    "backdrop_parallax": cfg.startup.backdrop_parallax,
+                },
+                "hooks": {
+                    "on_apply": cfg.hooks.on_apply,
+                },
+            });
+            serde_json::to_string_pretty(&payload)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        }
     }
 }

@@ -3,13 +3,25 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use bgpicker_core::{ParallaxSettings as CoreParallaxSettings, ResolvedTransition};
+use bgpicker_core::{
+    BlurSettings, ParallaxSettings as CoreParallaxSettings, ResolvedTransition,
+};
 use bgpicker_gfx::layered::LayeredSceneSpec;
 use bgpicker_gfx::{
     FrameInput, FrameModeTargets, KawaseSettings, LayerTargets, OutputSnapshot,
     ParallaxSettings as GfxParallaxSettings, RenderCommand, RendererHandle, StartupSplashSpec,
     TransitionEffect, TransitionSpec, WaylandRenderer,
 };
+
+/// Converts core `BlurSettings` to `bgpicker-gfx` `KawaseSettings`.
+pub fn to_gfx_kawase(b: &BlurSettings) -> KawaseSettings {
+    KawaseSettings {
+        passes: b.passes.clamp(1, 8),
+        offset: b.offset.clamp(0.1, 8.0),
+        saturation: b.saturation.clamp(0.0, 2.5),
+        brightness: b.brightness.clamp(-0.5, 0.5),
+    }
+}
 
 /// Converts core `ParallaxSettings` to `bgpicker-gfx` `ParallaxSettings`.
 pub fn to_gfx_parallax(p: CoreParallaxSettings) -> GfxParallaxSettings {

@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use bgpicker_core::{VideoHwAccelPref, VideoSettings};
 use bgpicker_gfx::FrameInput;
 use bgpicker_video::{
     CpuPixelFormat, DecodedFrame, DecoderConfig, FrameConsumer, FrameData, HwAccelPreference,
@@ -31,6 +32,7 @@ pub trait VideoBackend: Send + Sync {
     fn stop(&self);
     fn set_overview_open(&self, open: bool);
     fn is_playing_path(&self, path: &Path) -> bool;
+    fn update_settings(&self, _settings: VideoSettings) {}
     fn shutdown(&self);
 }
 
@@ -62,6 +64,7 @@ struct PlayerState {
 /// Real `bgpicker-video` backend driving one active stream shared across foreground & backdrop.
 pub struct RealVideoBackend {
     renderer: Arc<dyn RendererBackend>,
+    settings: Mutex<VideoSettings>,
     inner: Mutex<Option<PlayerState>>,
     shared: Mutex<Option<Arc<SharedPump>>>,
     pump_tx: Mutex<Option<Sender<PumpSignal>>>,
@@ -69,8 +72,13 @@ pub struct RealVideoBackend {
 
 impl RealVideoBackend {
     pub fn new(renderer: Arc<dyn RendererBackend>) -> Self {
+        Self::with_settings(renderer, VideoSettings::default())
+    }
+
+    pub fn with_settings(renderer: Arc<dyn RendererBackend>, settings: VideoSettings) -> Self {
         Self {
             renderer,
+            settings: Mutex::new(settings),
             inner: Mutex::new(None),
             shared: Mutex::new(None),
             pump_tx: Mutex::new(None),
@@ -83,6 +91,7 @@ impl RealVideoBackend {
             return Ok(());
         }
 
+        let cfg_video = self.settings.lock().expect("video settings mutex poisoned").clone();
         let hw_accel = match std::env::var("BGPICKER_VIDEO_HW")
             .ok()
             .map(|s| s.trim().to_ascii_lowercase())
@@ -93,13 +102,19 @@ impl RealVideoBackend {
             Some("vaapi") => HwAccelPreference::VaapiOnly,
             Some("software") => HwAccelPreference::SoftwareOnly,
             Some("auto") => HwAccelPreference::Auto,
-            _ => {
-                if self.renderer.prefers_cuda_decode() {
-                    HwAccelPreference::CudaFirst
-                } else {
-                    HwAccelPreference::Auto
+            _ => match cfg_video.hw_accel {
+                VideoHwAccelPref::CudaFirst => HwAccelPreference::CudaFirst,
+                VideoHwAccelPref::Cuda => HwAccelPreference::CudaOnly,
+                VideoHwAccelPref::Vaapi => HwAccelPreference::VaapiOnly,
+                VideoHwAccelPref::Software => HwAccelPreference::SoftwareOnly,
+                VideoHwAccelPref::Auto => {
+                    if self.renderer.prefers_cuda_decode() {
+                        HwAccelPreference::CudaFirst
+                    } else {
+                        HwAccelPreference::Auto
+                    }
                 }
-            }
+            },
         };
         let (pump_tx, pump_rx) = mpsc::channel::<PumpSignal>();
         let cb_tx = pump_tx.clone();
@@ -107,14 +122,14 @@ impl RealVideoBackend {
             hw_accel,
             prefer_dmabuf: false,
             cpu_format: CpuPixelFormat::Nv12,
-            sw_threads: 0,
+            sw_threads: cfg_video.sw_threads as usize,
             vaapi_device: None,
             looping: true,
             overview_open,
             min_ready_frames: 2,
             backdrop_seed_frames: 4,
             pace_frames: true,
-            buffer_pool_size: 8,
+            buffer_pool_size: cfg_video.buffer_pool_size.clamp(3, 32) as usize,
             frame_callback: Some(Arc::new(move |_target| {
                 let _ = cb_tx.send(PumpSignal::Wake);
             })),
@@ -282,6 +297,10 @@ impl VideoBackend for RealVideoBackend {
             return false;
         };
         st.active_path.as_deref() == Some(path) && st.player.is_ready()
+    }
+
+    fn update_settings(&self, settings: VideoSettings) {
+        *self.settings.lock().expect("video settings mutex poisoned") = settings;
     }
 
     fn shutdown(&self) {

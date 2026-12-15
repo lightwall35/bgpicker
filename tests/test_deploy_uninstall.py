@@ -33,6 +33,7 @@ class DeployUninstallTests(unittest.TestCase):
 
         shutil.copy2(REPO_ROOT / "deploy.sh", self.repo / "deploy.sh")
         shutil.copy2(REPO_ROOT / "uninstall.sh", self.repo / "uninstall.sh")
+        shutil.copy2(REPO_ROOT / "config.example.toml", self.repo / "config.example.toml")
         shutil.copy2(REPO_ROOT / "settings.example.json", self.repo / "settings.example.json")
         (self.repo / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
 
@@ -120,7 +121,7 @@ class DeployUninstallTests(unittest.TestCase):
 
         self.assertTrue((self.repo / "wallpapers").is_dir())
         self.assertTrue((self.repo / "dynamic").is_dir())
-        self.assertTrue((self.xdg_cfg / "bgpicker/settings.json").is_file())
+        self.assertTrue((self.xdg_cfg / "bgpicker/config.toml").is_file())
         for b in ("bgpickerctl", "bgpicker-daemon", "bgpicker-picker", "bgpicker-splash"):
             link = self.bin_dir / b
             self.assertTrue(link.is_symlink(), f"expected symlink at {link}")

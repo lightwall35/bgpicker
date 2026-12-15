@@ -1901,3 +1901,72 @@ fn a_new_picker_opens_on_the_layered_page_when_layered_is_active() {
     assert_eq!(ui.active_unfiltered_count(), 0);
     assert_eq!(ui.selector_layout().mode_opacity, 0.0);
 }
+
+#[test]
+fn empty_catalog_pages_are_skipped_and_all_empty_defaults_to_static() {
+    let settle = |ui: &mut PickerUi| {
+        let mut acts = Vec::new();
+        for _ in 0..40 {
+            ui.tick(0.016, &mut acts);
+        }
+        assert!(acts.is_empty());
+    };
+
+    // 1. Static & Layered populated, Video empty -> StepPage skips Video both ways and ShowPage(Video) is blocked.
+    let mut ui = PickerUi::new(PickerConfig::default(), 1920.0, 1080.0);
+    ui.handle_input(PickerInput::SetCatalog {
+        images: sample_images(),
+        videos: Vec::new(),
+    });
+    ui.handle_input(PickerInput::SetLayeredCatalog(vec![make_entry(
+        "gothic",
+        "/layered",
+    )]));
+    ui.handle_input(PickerInput::StartOpen);
+    settle(&mut ui);
+    assert_eq!(ui.page(), Page::Static);
+
+    ui.handle_input(PickerInput::ShowPage(Page::Video));
+    assert_eq!(ui.page(), Page::Static);
+
+    ui.handle_input(PickerInput::StepPage { forward: true });
+    assert_eq!(ui.page(), Page::Layered);
+    settle(&mut ui);
+
+    ui.handle_input(PickerInput::StepPage { forward: false });
+    assert_eq!(ui.page(), Page::Static);
+    settle(&mut ui);
+
+    // 2. Only Video populated while daemon was on Full/Simple -> async catalog opens directly on Video and cannot step off.
+    let mut ui_only_vid = PickerUi::new(PickerConfig::default(), 1920.0, 1080.0);
+    ui_only_vid.handle_input(PickerInput::StartOpen);
+    ui_only_vid.handle_input(PickerInput::SetCatalog {
+        images: Vec::new(),
+        videos: sample_videos(),
+    });
+    ui_only_vid.handle_input(PickerInput::SetLayeredCatalog(Vec::new()));
+    assert_eq!(ui_only_vid.page(), Page::Video);
+    settle(&mut ui_only_vid);
+    ui_only_vid.handle_input(PickerInput::StepPage { forward: false });
+    assert_eq!(ui_only_vid.page(), Page::Video);
+    ui_only_vid.handle_input(PickerInput::StepPage { forward: true });
+    assert_eq!(ui_only_vid.page(), Page::Video);
+
+    // 3. All 3 empty while daemon was on Video/Layered -> falls back to Static default once both catalogs arrive.
+    let mut ui_all_empty = PickerUi::new(PickerConfig::default(), 1920.0, 1080.0);
+    ui_all_empty.handle_input(PickerInput::SetDaemonState(DaemonStateSnapshot {
+        engine: EngineKind::Video,
+        ..DaemonStateSnapshot::default()
+    }));
+    ui_all_empty.handle_input(PickerInput::StartOpen);
+    assert_eq!(ui_all_empty.page(), Page::Video);
+    ui_all_empty.handle_input(PickerInput::SetCatalog {
+        images: Vec::new(),
+        videos: Vec::new(),
+    });
+    ui_all_empty.handle_input(PickerInput::SetLayeredCatalog(Vec::new()));
+    assert_eq!(ui_all_empty.page(), Page::Static);
+    settle(&mut ui_all_empty);
+    ui_all_empty.handle_input(PickerInput::StepPage { forward: true });
+    assert_eq!(ui_all_empty.page(), Page::Static);
+}

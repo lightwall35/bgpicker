@@ -242,8 +242,20 @@ impl BgPickerPaths {
         }
     }
 
+    pub fn config_file(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
+    }
+
     pub fn settings_file(&self) -> PathBuf {
         self.config_dir.join("settings.json")
+    }
+
+    pub fn transition_state_file(&self) -> PathBuf {
+        self.state_dir.join("transition")
+    }
+
+    pub fn transition_source_file(&self) -> PathBuf {
+        self.state_dir.join("transition-source")
     }
 
     pub fn switch_lock_file(&self) -> PathBuf {
@@ -531,6 +543,24 @@ pub fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), PathsError> {
         let _ = fs::remove_file(&tmp_path);
     }
     res
+}
+
+/// Expands leading `~` or `$HOME` components against `home_dir`.
+pub fn expand_user_path(raw: &Path, home_dir: &Path) -> PathBuf {
+    let text = raw.to_string_lossy();
+    if text == "~" || text == "$HOME" {
+        return home_dir.to_path_buf();
+    }
+    if let Some(rest) = text.strip_prefix("~/") {
+        return home_dir.join(rest);
+    }
+    if let Some(rest) = text.strip_prefix("$HOME/") {
+        return home_dir.join(rest);
+    }
+    if let Some(rest) = text.strip_prefix("${HOME}/") {
+        return home_dir.join(rest);
+    }
+    raw.to_path_buf()
 }
 
 /// Atomically writes a text line (appending trailing `\n` if omitted).

@@ -44,6 +44,7 @@ bgpickerctl startup-placeholder [on|off|toggle]
 bgpickerctl placeholder-cache [on|off|toggle]
 bgpickerctl transition [fade|wipe|wave|grow|outer|strips|curtain|random|none]
 bgpickerctl engine [status|full|simple|video|toggle]
+bgpickerctl config {path|init [--force]|check|dump [--json]}
 bgpickerctl reload-settings
 bgpickerctl clear-cache [--deep] [--picker] [--disk] [--all]
 ```
@@ -117,7 +118,7 @@ cd ~/playground/bgpicker
 
 `deploy.sh` 会依次完成以下工作（全部操作幂等，可随时重复运行）：
 1. 检查编译与运行期依赖，缺少构建库时输出当前发行版对应的安装命令。
-2. 创建 `wallpapers/`、`dynamic/`、`layered/` 及 `${XDG_CONFIG_HOME:-~/.config}/bgpicker/`，并在不存在 `settings.json` 时从 `settings.example.json` 复制默认配置。
+2. 创建 `wallpapers/`、`dynamic/`、`layered/` 及 `${XDG_CONFIG_HOME:-~/.config}/bgpicker/`，并在不存在 `config.toml` / `settings.json` 时从 `config.example.toml` 复制默认配置。
 3. 执行 `cargo build --release`，编译 `bgpicker-daemon`、`bgpickerctl`、`bgpicker-picker` 与 `bgpicker-splash`。
 4. 将上述 4 个可执行文件软链接到 `~/.local/bin`（可用 `--no-bin-link` 或 `--bin-dir` 自定义）。
 5. 自动备份 `~/.config/niri/config.kdl` 后写入受管理的开机自启动、`layer-rule` 概览模糊规则与默认快捷键（若无冲突），并自动调用 `niri validate` 校验语法（校验失败自动回滚）。
@@ -293,50 +294,28 @@ bgpickerctl picker close
 
 - **同面平滑模式切换**：普通（居中填充）与视差模式切换时，在同一个 EGL 表面内插值更新采样矩形与平移权重（`modeTransitionMs`，默认 `500` ms），无多渲染器交接闪烁。
 - **niri 事件驱动**：`bgpicker-daemon` 直接连接 `NIRI_SOCKET` 监听工作区与焦点窗口列变化，按每块输出独立计算视差进度并以 `OutCubic` 缓动推进动画；空闲时重置帧调度锚点并仅按需重绘，不会把闲置时长计入动画第 0 帧。
-- **配置热重载**：守护进程通过 `inotify` 监听 `${XDG_CONFIG_HOME:-~/.config}/bgpicker/settings.json`，也可手动执行 `bgpickerctl reload-settings`。
+- **配置热重载与状态分离**：守护进程通过 `inotify` 监听 `${XDG_CONFIG_HOME:-~/.config}/bgpicker/` 下的 `config.toml`（主配置，支持 `#` 注释，也可回退兼容旧 `settings.json`），也可手动执行 `bgpickerctl reload-settings`。程序与 `bgpickerctl` **绝不回写**用户的 `config.toml`；面板内点击转场或执行 `bgpickerctl transition` 仅写入 `${XDG_STATE_HOME:-~/.local/state}/bgpicker/transition`。
 
-首次使用可复制示例配置（或由面板按钮自动创建）：
+首次使用可生成默认配置（若已有旧 `settings.json` 会自动迁移其中参数）：
 
 ```bash
-mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/bgpicker"
-cp -n settings.example.json "${XDG_CONFIG_HOME:-$HOME/.config}/bgpicker/settings.json"
+bgpickerctl config init    # 生成 ~/.config/bgpicker/config.toml
+bgpickerctl config check   # 校验 TOML 语法与键名
+bgpickerctl config dump    # 查看当前生效的完整配置（支持 --json）
 ```
 
-参数示例见 `settings.example.json`：
+完整配置分组见 [`config.example.toml`](config.example.toml)（支持 `[paths]`、`[parallax]`、`[blur]`、`[transition]`、`[picker]`、`[video]`、`[startup]`、`[hooks]`；当 `config.toml` 不存在时仍兼容读取 `settings.json`）：
 
-```json
-{
-  "parallax": {
-    "zoom": 1.12,
-    "columnSpan": 6,
-    "durationMs": 350,
-    "modeTransitionMs": 500,
-    "maxTextureSize": 8192
-  },
-  "transition": {
-    "type": "fade",
-    "durationMs": 800,
-    "fps": 60,
-    "angle": 45,
-    "position": [0.5, 0.5],
-    "wave": [20, 20]
-  }
-}
-```
-
-| 参数 | 默认 | 范围／说明 |
+| 分组 | 常用键与默认值 | 说明 |
 | --- | --- | --- |
-| `parallax.zoom` | `1.12` | `[1.0, 2.0]` 普通比例图片放大倍率；超宽长图按高度适配并利用自身横向余量 |
-| `parallax.columnSpan` | `6` | `[0, 100]` 从第一列移到另一端所需的列数；`0` 表示按当前工作区列数自动铺满 |
-| `parallax.durationMs` | `350` | `[0, 3000]` 视差列切换动画时长（毫秒） |
-| `parallax.modeTransitionMs` | `500` | `[0, 3000]` 普通／视差模式平滑过渡时长（毫秒）；`0` 为立即切换 |
-| `parallax.maxTextureSize` | `8192` | `[1024, 16384]` 静态壁纸解码最大边长 |
-| `transition.type` | `fade` | `fade` / `wipe` / `wave` / `grow` / `outer` / `strips` / `curtain` / `random` / `none` |
-| `transition.durationMs` | `800` | `[0, 5000]` 换图过渡时长（毫秒）；`0` 为立即切换 |
-| `transition.fps` | `60` | `[1, 240]` 兼容帧率参数 |
-| `transition.angle` | `45` | `[0, 360]` 斜扫／波浪方向（度） |
-| `transition.position` | `[0.5, 0.5]` | `[0, 1]` 圆形展开／收拢归一化中心 `[x, y]` |
-| `transition.wave` | `[20, 20]` | `[1, 500]` 波浪宽度与振幅 |
+| `[paths]` | `wallpapers_dir` / `videos_dir` / `layered_dir` | 自定义媒体目录（支持 `~` 与 `$HOME`，留空则使用仓库内目录） |
+| `[parallax]` | `zoom = 1.12`, `column_span = 6`, `duration_ms = 350`, `mode_transition_ms = 500`, `max_texture_size = 8192` | 视差放大倍率、跨列进度、切换与平滑时长、最大解码尺寸 |
+| `[blur]` | `passes = 3`, `offset = 1.25`, `saturation = 1.12`, `brightness = -0.04`, `compat_size = "1920x1080"`, `compat_sigma = 20.0` | 概览背景 Dual-Kawase 模糊参数与锁屏兼容静态模糊参数 |
+| `[transition]` | `type`, `duration_ms = 800`, `fps = 60`, `angle = 45.0`, `position = [0.5, 0.5]`, `wave = [20.0, 20.0]`, `random_pool` | 转场效果、`random_pool` 随机池白名单及几何/波浪参数 |
+| `[picker]` | `carousel_mode = "wrap"`, `overlay_opacity = 0.80`, `corner_radius = 12.0`, `item_width = 300.0`, `item_height = 420.0`, `skew_factor = -0.35`, ... | 选图面板外观、卡片尺寸、倾斜与长按/悬停缩放参数 |
+| `[video]` | `hw_accel = "auto"`, `buffer_pool_size = 8`, `sw_threads = 0` | 视频硬解策略（`auto`/`cuda-first`/`cuda`/`vaapi`/`software`，`BGPICKER_VIDEO_HW` 可覆盖） |
+| `[startup]` | `placeholder`, `placeholder_cache`, `backdrop_parallax` | 无对应 state 文件时的默认启动开关 |
+| `[hooks]` | `on_apply` | 应用壁纸后异步执行的外部命令（提供 `BGPICKER_MEDIA_PATH`/`_MODE`/`_ENGINE`/`_KIND`） |
 
 ## 状态、缓存与环境变量
 
@@ -350,6 +329,7 @@ cp -n settings.example.json "${XDG_CONFIG_HOME:-$HOME/.config}/bgpicker/settings
 | `${XDG_STATE_HOME:-~/.local/state}/bgpicker/mode` | 完整模式静态偏好：`normal`／`parallax`（兼容旧 `awww`） |
 | `${XDG_STATE_HOME:-~/.local/state}/bgpicker/backdrop_parallax` | 模糊背景视差开关：`on`／`off` |
 | `${XDG_STATE_HOME:-~/.local/state}/bgpicker/video-wallpaper`、`video-mode` | 上次视频路径及 `normal`／`parallax` 模式 |
+| `${XDG_STATE_HOME:-~/.local/state}/bgpicker/transition` | 当前选中的转场效果（与只读 `config.toml` 分离） |
 | `${XDG_STATE_HOME:-~/.local/state}/bgpicker/startup_placeholder`、`placeholder_cache` | 开机垫图与高分辨率缓存开关（默认 `on`） |
 | `${XDG_STATE_HOME:-~/.local/state}/bgpicker/startup-placeholder-{front,back}.pid`、`startup-placeholder.lock` | 独立开机垫图进程 PID 与防重排他锁 |
 | `${XDG_STATE_HOME:-~/.local/state}/bgpicker/simple-{front,back}.pid` | 简洁模式两个 `swaybg` 实例的 PID 与启动时间 |

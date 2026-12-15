@@ -6,15 +6,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-/// Watches `<config_dir>` via Linux `inotify` for atomic updates to `<file_name>`
-/// (such as `settings.json` replaced by `rename` or edited in place) and invokes `on_change`.
+/// Watches `<config_dir>` via Linux `inotify` for atomic updates to any file in `target_names`
+/// (such as `config.toml` or `settings.json` replaced by `rename` or edited in place) and invokes `on_change`.
 pub struct SettingsWatcher {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl SettingsWatcher {
-    pub fn spawn<F>(settings_path: &Path, mut on_change: F) -> std::io::Result<Self>
+    pub fn spawn<F>(settings_path: &Path, on_change: F) -> std::io::Result<Self>
     where
         F: FnMut() + Send + 'static,
     {
@@ -22,19 +22,31 @@ impl SettingsWatcher {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-
-        let target_name = settings_path
+        let name = settings_path
             .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("settings.json");
+        Self::spawn_for_names(parent, &[name], on_change)
+    }
+
+    pub fn spawn_for_names<F>(dir: &Path, names: &[&str], mut on_change: F) -> std::io::Result<Self>
+    where
+        F: FnMut() + Send + 'static,
+    {
+        fs::create_dir_all(dir)?;
+
+        let targets: Vec<Vec<u8>> = names
+            .iter()
+            .filter(|n| !n.is_empty())
             .map(|n| n.as_bytes().to_vec())
-            .unwrap_or_else(|| b"settings.json".to_vec());
+            .collect();
 
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
 
-        let c_dir = CString::new(parent.as_os_str().as_bytes()).map_err(|_| {
+        let c_dir = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
             unsafe { libc::close(fd) };
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior nul in path")
         })?;
@@ -94,7 +106,7 @@ impl SettingsWatcher {
                                         as *const libc::c_char
                                 };
                                 let c_name = unsafe { CStr::from_ptr(name_ptr) };
-                                if c_name.to_bytes() == target_name.as_slice() {
+                                if targets.iter().any(|t| t.as_slice() == c_name.to_bytes()) {
                                     triggered = true;
                                 }
                             }

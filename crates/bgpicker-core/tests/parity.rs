@@ -954,3 +954,152 @@ fn startup_placeholder_paths_and_protocol_requests_roundtrip() {
         cache_req
     );
 }
+
+#[test]
+fn global_config_toml_parses_clamps_and_expands_paths() {
+    let example_toml = include_str!("../../../config.example.toml");
+    let warnings = bgpicker_core::check_toml_warnings(example_toml).expect("valid example toml");
+    assert!(warnings.is_empty(), "example config had warnings: {warnings:?}");
+
+    let raw = r#"
+# user comment preserved
+[paths]
+wallpapers_dir = "~/Walls"
+videos_dir = "$HOME/Videos"
+layered_dir = "${HOME}/Layered"
+
+[parallax]
+zoom = 9.0
+column_span = 200
+max_texture_size = 64
+
+[blur]
+passes = 99
+offset = 0.01
+saturation = 5.0
+brightness = -2.0
+compat_size = "invalid"
+compat_sigma = 999.0
+
+[transition]
+type = "curtain"
+duration_ms = 99999
+angle = -10.0
+position = [2.0, -1.0]
+random_pool = ["fade", "strips", "random", "none", "fade"]
+
+[picker]
+carousel_mode = "linear"
+overlay_opacity = 2.0
+
+[video]
+hw_accel = "vaapi"
+buffer_pool_size = 100
+sw_threads = 99
+"#;
+    let cfg = bgpicker_core::GlobalConfig::from_toml_str(raw, None).expect("parse toml");
+    let dirs = cfg.paths.resolve(Path::new("/proj"), Path::new("/home/alice"));
+    assert_eq!(dirs.wallpapers_dir, PathBuf::from("/home/alice/Walls"));
+    assert_eq!(dirs.videos_dir, PathBuf::from("/home/alice/Videos"));
+    assert_eq!(dirs.layered_dir, PathBuf::from("/home/alice/Layered"));
+
+    assert_eq!(cfg.parallax.zoom, 2.0);
+    assert_eq!(cfg.parallax.column_span, 100);
+    assert_eq!(cfg.parallax.max_texture_size, 1024);
+
+    assert_eq!(cfg.blur.passes, 8);
+    assert!((cfg.blur.offset - 0.1).abs() < 1e-6);
+    assert!((cfg.blur.saturation - 2.5).abs() < 1e-6);
+    assert!((cfg.blur.brightness - (-0.5)).abs() < 1e-6);
+    assert_eq!(cfg.blur.compat_size, "1920x1080");
+    assert!((cfg.blur.compat_sigma - 200.0).abs() < 1e-6);
+
+    assert_eq!(cfg.configured_transition_type, Some(TransitionType::Curtain));
+    assert_eq!(cfg.transition.duration_ms, 5000);
+    assert_eq!(cfg.transition.angle, 0.0);
+    assert_eq!(cfg.transition.position, [1.0, 0.0]);
+    assert_eq!(
+        cfg.random_pool,
+        vec![TransitionType::Fade, TransitionType::Strips]
+    );
+    assert_eq!(cfg.picker.carousel_mode, "standard");
+    assert_eq!(cfg.picker.overlay_opacity, 1.0);
+    assert_eq!(cfg.video.hw_accel, bgpicker_core::VideoHwAccelPref::Vaapi);
+    assert_eq!(cfg.video.buffer_pool_size, 32);
+    assert_eq!(cfg.video.sw_threads, 32);
+
+    let mut rng = StdRng::seed_from_u64(42);
+    for _ in 0..20 {
+        let res = cfg.resolve_transition_with_rng(TransitionType::Random, false, &mut rng);
+        assert!(matches!(
+            res.transition_type,
+            TransitionType::Fade | TransitionType::Strips
+        ));
+    }
+}
+
+#[test]
+fn global_config_fallback_and_state_separation() {
+    let tmp = TempDir::new("global-cfg-sep");
+    let paths = BgPickerPaths::with_roots(
+        tmp.path().join("home"),
+        tmp.path().join("config"),
+        tmp.path().join("cache"),
+        tmp.path().join("state"),
+        tmp.path().join("run"),
+    );
+    fs::create_dir_all(&paths.config_dir).unwrap();
+
+    // 1. Legacy JSON fallback when config.toml is absent.
+    fs::write(paths.settings_file(), r#"{"transition":{"type":"strips"}}"#).unwrap();
+    let legacy = bgpicker_core::GlobalConfig::load_from_paths(&paths).unwrap();
+    assert_eq!(legacy.configured_transition_type, Some(TransitionType::Strips));
+    assert_eq!(
+        bgpicker_core::sync_runtime_transition_with_config(&paths, &legacy),
+        TransitionType::Strips
+    );
+
+    // 2. Init migrates legacy JSON into config.toml and refuses overwrite without --force.
+    let (created, migrated) = bgpicker_core::init_config_file(&paths, false).unwrap();
+    assert_eq!(created, paths.config_file());
+    assert!(migrated);
+    assert!(bgpicker_core::init_config_file(&paths, false).is_err());
+
+    let user_toml = "# Hand-edited comment MUST survive!\n[transition]\ntype = \"fade\"\n";
+    fs::write(&created, user_toml).unwrap();
+    let cfg = bgpicker_core::GlobalConfig::load_from_paths(&paths).unwrap();
+    assert_eq!(
+        bgpicker_core::sync_runtime_transition_with_config(&paths, &cfg),
+        TransitionType::Fade
+    );
+
+    // 3. Interactive runtime selection persists in state/transition and leaves config.toml untouched.
+    bgpicker_core::set_runtime_transition(
+        &paths,
+        TransitionType::Curtain,
+        cfg.configured_transition_type,
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(&created).unwrap(), user_toml);
+    assert_eq!(
+        bgpicker_core::effective_transition_type(&paths, &cfg),
+        TransitionType::Curtain
+    );
+    assert_eq!(
+        bgpicker_core::sync_runtime_transition_with_config(&paths, &cfg),
+        TransitionType::Curtain
+    );
+
+    // 4. Editing [transition].type in config.toml later takes effect cleanly.
+    fs::write(&created, "[transition]\ntype = \"wipe\"\n").unwrap();
+    let edited = bgpicker_core::GlobalConfig::load_from_paths(&paths).unwrap();
+    assert_eq!(
+        bgpicker_core::sync_runtime_transition_with_config(&paths, &edited),
+        TransitionType::Wipe
+    );
+
+    // 5. Malformed TOML errors without panic, and warnings detect unknown keys.
+    assert!(bgpicker_core::GlobalConfig::from_toml_str("[transition\nbad = ", None).is_err());
+    let warnings = bgpicker_core::check_toml_warnings("[unknown_sec]\nfoo = 1\n").unwrap();
+    assert!(!warnings.is_empty());
+}

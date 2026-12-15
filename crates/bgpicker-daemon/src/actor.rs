@@ -8,15 +8,12 @@ use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use bgpicker_core::catalog::{
     cached_startup_placeholder_path, prepare_startup_placeholder,
 };
-use bgpicker_core::config::{
-    read_settings_json, resolve_transition, set_transition_type, BgPickerConfig,
-};
+use bgpicker_core::config::BgPickerConfig;
 use bgpicker_core::niri::NiriState;
 use bgpicker_core::paths::{
     atomic_write_text, BackdropParallax, BgPickerPaths, EngineKind, PersistedState, VideoMode,
@@ -27,14 +24,16 @@ use bgpicker_core::protocol::{
     OutputStatus, Request, Response, ResponseData, VideoModeAction,
 };
 use bgpicker_core::{
-    read_splash_header, retire_startup_placeholders, write_splash_bin_from_packed,
+    effective_transition_type, load_persisted_with_startup, read_splash_header,
+    retire_startup_placeholders, set_runtime_transition, sync_runtime_transition_with_config,
+    write_splash_bin_from_packed, BlurSettings, GlobalConfig, ResolvedMediaDirs,
 };
 pub use bgpicker_core::list_videos_sorted;
 use bgpicker_gfx::layered::{render_composite_rgba, LayeredSceneSpec};
-use bgpicker_gfx::{FrameInput, FrameModeTargets, KawaseSettings, LayerTargets, PixelFormat, TransitionSpec};
+use bgpicker_gfx::{FrameInput, FrameModeTargets, LayerTargets, PixelFormat, TransitionSpec};
 
 use crate::layered::{self, Scene};
-use crate::renderer::{to_gfx_parallax, to_gfx_transition, RendererBackend};
+use crate::renderer::{to_gfx_kawase, to_gfx_parallax, to_gfx_transition, RendererBackend};
 use crate::video::VideoBackend;
 
 /// Snapshot shared lock-free/read-mostly with IPC status handlers so `status`
@@ -51,6 +50,7 @@ pub struct SharedStatusSnapshot {
     pub startup_placeholder: bool,
     pub placeholder_cache: bool,
     pub config: BgPickerConfig,
+    pub global_config: GlobalConfig,
     pub busy: bool,
     pub niri_connected: bool,
     pub overview_open: bool,
@@ -108,25 +108,40 @@ impl DaemonActorHandle {
             Request::Ping => Response::ok(ResponseData::Pong),
             Request::Status => Response::ok(ResponseData::Status(Box::new(self.status_snapshot()))),
             Request::ResolveTransition { instant } => {
-                match read_settings_json(&self.paths.settings_file()) {
-                    Ok(raw) => {
-                        let resolved = resolve_transition(&raw, instant);
+                match GlobalConfig::load_from_paths(&self.paths) {
+                    Ok(cfg) => {
+                        let effective = effective_transition_type(&self.paths, &cfg);
+                        let resolved = cfg.resolve_transition(effective, instant);
                         Response::ok(ResponseData::ResolvedTransition(resolved))
                     }
                     Err(err) => Response::err(err.to_string()),
                 }
             }
             Request::LayeredCatalog => {
+                let layered_dir = self
+                    .snapshot
+                    .read()
+                    .expect("status snapshot lock poisoned")
+                    .global_config
+                    .media_dirs(&self.paths, &self.project_dir)
+                    .layered_dir;
                 Response::ok(ResponseData::Catalog(layered::build_catalog(
-                    &self.project_dir, &self.paths.cache_dir,
+                    &layered_dir,
+                    &self.paths.cache_dir,
                 )))
             }
             Request::Catalog {
                 image_dir,
                 video_dir,
             } => {
-                let img = image_dir.unwrap_or_else(|| self.project_dir.join("wallpapers"));
-                let vid = video_dir.unwrap_or_else(|| self.project_dir.join("dynamic"));
+                let dirs = self
+                    .snapshot
+                    .read()
+                    .expect("status snapshot lock poisoned")
+                    .global_config
+                    .media_dirs(&self.paths, &self.project_dir);
+                let img = image_dir.unwrap_or(dirs.wallpapers_dir);
+                let vid = video_dir.unwrap_or(dirs.videos_dir);
                 match bgpicker_core::catalog::build_bundle(&img, &vid, &self.paths.cache_dir) {
                     Ok(bundle) => Response::ok(ResponseData::Catalog(bundle)),
                     Err(err) => Response::err(err.to_string()),
@@ -206,10 +221,17 @@ impl DaemonActor {
         renderer: Arc<dyn RendererBackend>,
         video: Arc<dyn VideoBackend>,
     ) -> Self {
-        let persisted = PersistedState::load(&paths);
-        let raw_settings = read_settings_json(&paths.settings_file())
-            .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
-        let config = BgPickerConfig::from_value(&raw_settings);
+        let (global_config, config_err) = match GlobalConfig::load_from_paths(&paths) {
+            Ok(cfg) => (cfg, None),
+            Err(err) => {
+                log::warn!("BgPicker: config load failed, falling back to defaults: {err}");
+                (GlobalConfig::default(), Some(err.to_string()))
+            }
+        };
+        let effective_t = sync_runtime_transition_with_config(&paths, &global_config);
+        let config = global_config.to_bgpicker_config(effective_t);
+        let persisted = load_persisted_with_startup(&paths, &global_config.startup);
+        video.update_settings(global_config.video.clone());
 
         let init_snapshot = SharedStatusSnapshot {
             engine: persisted.engine,
@@ -222,11 +244,12 @@ impl DaemonActor {
             startup_placeholder: persisted.startup_placeholder,
             placeholder_cache: persisted.placeholder_cache,
             config,
+            global_config: global_config.clone(),
             busy: false,
             niri_connected: false,
             overview_open: false,
             focused_output: None,
-            last_error: None,
+            last_error: config_err.clone(),
         };
 
         let snapshot = Arc::new(RwLock::new(init_snapshot));
@@ -246,12 +269,12 @@ impl DaemonActor {
             renderer,
             video,
             state: persisted,
-            raw_settings,
+            global_config,
             config,
             niri_connected: false,
             niri_state: NiriState::initial(),
             last_output_progress: std::collections::HashMap::new(),
-            last_error: None,
+            last_error: config_err,
             restored_once: false,
             startup_seed: None,
             snapshot,
@@ -298,7 +321,7 @@ struct ActorRunner {
     renderer: Arc<dyn RendererBackend>,
     video: Arc<dyn VideoBackend>,
     state: PersistedState,
-    raw_settings: Value,
+    global_config: GlobalConfig,
     config: BgPickerConfig,
     niri_connected: bool,
     niri_state: NiriState,
@@ -316,10 +339,15 @@ enum StartupSeedKind {
 }
 
 impl ActorRunner {
+    fn media_dirs(&self) -> ResolvedMediaDirs {
+        self.global_config.media_dirs(&self.paths, &self.project_dir)
+    }
+
     fn sync_renderer_initial_modes(&self) {
-        let _ = self
-            .renderer
-            .update_settings(to_gfx_parallax(self.config.parallax), KawaseSettings::default());
+        let _ = self.renderer.update_settings(
+            to_gfx_parallax(self.config.parallax),
+            to_gfx_kawase(&self.global_config.blur),
+        );
         let (fg_parallax, bg_parallax) = match self.state.engine {
             EngineKind::Simple => (false, false),
             EngineKind::Layered => (true, self.state.backdrop_parallax.is_on()),
@@ -356,6 +384,7 @@ impl ActorRunner {
                 startup_placeholder: self.state.startup_placeholder,
                 placeholder_cache: self.state.placeholder_cache,
                 config: self.config,
+                global_config: self.global_config.clone(),
                 busy,
                 niri_connected: self.niri_connected,
                 overview_open: self.niri_state.overview_open,
@@ -370,7 +399,13 @@ impl ActorRunner {
             match msg {
                 ActorMsg::Shutdown => break,
                 ActorMsg::SettingsChanged => {
-                    let _ = self.reload_settings_inner();
+                    match self.reload_settings_inner() {
+                        Ok(()) => self.last_error = None,
+                        Err(err) => {
+                            log::warn!("BgPicker: keeping previous config after reload error: {err}");
+                            self.last_error = Some(err);
+                        }
+                    }
                     self.publish_snapshot(false);
                 }
                 ActorMsg::NiriUpdate { connected, state } => {
@@ -486,17 +521,26 @@ impl ActorRunner {
                 instant,
                 backdrop,
             } => match self.cmd_apply_static(&path, mode, instant, EngineKind::Full, backdrop) {
-                Ok(()) => Response::ok_empty(),
+                Ok(()) => {
+                    if !instant {
+                        self.maybe_spawn_on_apply_hook("static");
+                    }
+                    Response::ok_empty()
+                }
                 Err(e) => Response::err(e),
             },
             Request::ApplyLayered { path, only_if_active } => {
                 if only_if_active && self.state.engine != EngineKind::Layered {
                     return Response::err("layered engine is no longer active");
                 }
-                match Scene::load_for_project(&self.project_dir, &path)
+                let layered_dir = self.media_dirs().layered_dir;
+                match Scene::load_for_project(&self.project_dir, &layered_dir, &path)
                     .and_then(|scene| self.cmd_apply_layered(scene, false))
                 {
-                    Ok(()) => Response::ok_empty(),
+                    Ok(()) => {
+                        self.maybe_spawn_on_apply_hook("layered");
+                        Response::ok_empty()
+                    }
                     Err(e) => Response::err(e),
                 }
             }
@@ -527,23 +571,32 @@ impl ActorRunner {
                 path,
                 backdrop,
             } => match self.cmd_apply_video(mode, path, false, backdrop) {
-                Ok(()) => Response::ok_empty(),
+                Ok(()) => {
+                    self.maybe_spawn_on_apply_hook("video");
+                    Response::ok_empty()
+                }
                 Err(e) => Response::err(e),
             },
             Request::SetEngine { engine } => match self.cmd_set_engine(engine) {
-                Ok(()) => Response::ok(ResponseData::Message(self.state.engine.as_str().into())),
+                Ok(()) => {
+                    let kind = match self.state.engine {
+                        EngineKind::Video => "video",
+                        EngineKind::Layered => "layered",
+                        EngineKind::Full | EngineKind::Simple => "static",
+                    };
+                    self.maybe_spawn_on_apply_hook(kind);
+                    Response::ok(ResponseData::Message(self.state.engine.as_str().into()))
+                }
                 Err(e) => Response::err(e),
             },
             Request::SetTransition { transition_type } => {
-                match set_transition_type(
-                    &self.paths.settings_file(),
-                    &self.paths.switch_lock_file(),
+                match set_runtime_transition(
+                    &self.paths,
                     transition_type,
+                    self.global_config.configured_transition_type,
                 ) {
                     Ok(()) => {
-                        if let Err(e) = self.reload_settings_inner() {
-                            return Response::err(e);
-                        }
+                        self.config.transition.transition_type = transition_type;
                         Response::ok(ResponseData::TransitionSettings(self.config.transition))
                     }
                     Err(e) => Response::err(e.to_string()),
@@ -563,12 +616,14 @@ impl ActorRunner {
     }
 
     fn reload_settings_inner(&mut self) -> Result<(), String> {
-        let raw = read_settings_json(&self.paths.settings_file()).map_err(|e| e.to_string())?;
-        let next = BgPickerConfig::from_value(&raw);
-        self.raw_settings = raw;
-        self.config = next;
+        let next = GlobalConfig::load_from_paths(&self.paths).map_err(|e| e.to_string())?;
+        let effective_t = sync_runtime_transition_with_config(&self.paths, &next);
+        let next_cfg = next.to_bgpicker_config(effective_t);
         self.renderer
-            .update_settings(to_gfx_parallax(next.parallax), KawaseSettings::default())?;
+            .update_settings(to_gfx_parallax(next_cfg.parallax), to_gfx_kawase(&next.blur))?;
+        self.video.update_settings(next.video.clone());
+        self.global_config = next;
+        self.config = next_cfg;
         Ok(())
     }
 
@@ -831,7 +886,7 @@ impl ActorRunner {
                     fg_parallax,
                     bg_parallax,
                 )?;
-                spawn_compat_blur_update(&self.paths, &wallpaper);
+                spawn_compat_blur_update(&self.paths, &wallpaper, &self.global_config.blur);
                 if self.state.placeholder_cache {
                     let dst = self.target_splash_pixel_size();
                     let bin = self.paths.startup_splash_fg_bin_file();
@@ -972,8 +1027,8 @@ impl ActorRunner {
             EngineKind::Video | EngineKind::Layered => return Err("internal error: non-static engine in apply_static".into()),
         };
 
-        let resolved = resolve_transition(
-            &self.raw_settings,
+        let resolved = self.global_config.resolve_transition(
+            self.config.transition.transition_type,
             instant || target_engine == EngineKind::Simple,
         );
         let spec = to_gfx_transition(resolved);
@@ -1012,7 +1067,7 @@ impl ActorRunner {
         self.state.current_wallpaper = Some(canonical.clone());
         self.restored_once = true;
 
-        spawn_compat_blur_update(&self.paths, &canonical);
+        spawn_compat_blur_update(&self.paths, &canonical, &self.global_config.blur);
         if self.state.placeholder_cache {
             spawn_placeholder_cache_update(&self.paths, &canonical, false, splash_target);
         }
@@ -1138,7 +1193,8 @@ impl ActorRunner {
                     spawn_placeholder_cache_update(&self.paths, wp, false, splash);
                 }
             }
-            if let Some(vid) = self.state.current_video_available(&self.project_dir) {
+            let videos_dir = self.media_dirs().videos_dir;
+            if let Some(vid) = self.state.current_video_available(&videos_dir) {
                 let splash = active_is_video.then_some(SplashBinTarget {
                     bin_path: bin,
                     dst_size: dst,
@@ -1171,10 +1227,12 @@ impl ActorRunner {
 
         let raw_path = match path {
             Some(p) => p,
-            None => self
-                .state
-                .current_video_available(&self.project_dir)
-                .ok_or_else(|| "BgPicker: no video found in dynamic/".to_string())?,
+            None => {
+                let videos_dir = self.media_dirs().videos_dir;
+                self.state
+                    .current_video_available(&videos_dir)
+                    .ok_or_else(|| format!("BgPicker: no video found in {}", videos_dir.display()))?
+            }
         };
         if !raw_path.is_file() {
             return Err(format!(
@@ -1221,7 +1279,9 @@ impl ActorRunner {
             Duration::from_secs(15),
         )?;
 
-        let resolved = resolve_transition(&self.raw_settings, instant);
+        let resolved = self
+            .global_config
+            .resolve_transition(self.config.transition.transition_type, instant);
         let spec = to_gfx_transition(resolved);
 
         let fg_parallax = target_mode == VideoMode::Parallax;
@@ -1305,21 +1365,33 @@ impl ActorRunner {
     }
 
     fn default_layered_scene(&self) -> Result<Scene, String> {
-        if let Some(scene) = self.state.layered_wallpaper.as_deref()
-            .and_then(|path| Scene::load_for_project(&self.project_dir, path).ok())
-        {
+        let layered_dir = self.media_dirs().layered_dir;
+        if let Some(scene) = self.state.layered_wallpaper.as_deref().and_then(|path| {
+            Scene::load_for_project(&self.project_dir, &layered_dir, path).ok()
+        }) {
             return Ok(scene);
         }
-        layered::candidate_paths(&self.project_dir).into_iter()
+        layered::candidate_paths(&layered_dir)
+            .into_iter()
             .find_map(|path| Scene::load(&path).ok())
             .ok_or_else(|| "BgPicker: no valid layered scenes; use apply-layered <directory>".into())
     }
 
     fn static_wallpaper_for_switch(&self) -> Result<PathBuf, String> {
-        self.state.current_wallpaper.clone().filter(|p| p.is_file())
-            .or_else(|| self.state.layered_wallpaper.as_deref()
-                .and_then(|path| Scene::load_for_project(&self.project_dir, path).ok())
-                .map(|scene| scene.preview))
+        let layered_dir = self.media_dirs().layered_dir;
+        self.state
+            .current_wallpaper
+            .clone()
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                self.state
+                    .layered_wallpaper
+                    .as_deref()
+                    .and_then(|path| {
+                        Scene::load_for_project(&self.project_dir, &layered_dir, path).ok()
+                    })
+                    .map(|scene| scene.preview)
+            })
             .ok_or_else(|| "BgPicker: select a wallpaper first".to_string())
     }
 
@@ -1353,7 +1425,10 @@ impl ActorRunner {
         let instant = instant
             || (self.state.engine == EngineKind::Layered
                 && self.state.layered_wallpaper.as_deref() == Some(scene.path.as_path()));
-        let transition = to_gfx_transition(resolve_transition(&self.raw_settings, instant));
+        let transition = to_gfx_transition(
+            self.global_config
+                .resolve_transition(self.config.transition.transition_type, instant),
+        );
         let splash_dst = self.target_splash_pixel_size();
         let splash_bin = self.paths.startup_splash_fg_bin_file();
         let needs_splash = self.state.placeholder_cache
@@ -1377,7 +1452,7 @@ impl ActorRunner {
         if mark_restored {
             self.restored_once = true;
         }
-        spawn_compat_blur_update(&self.paths, &scene.preview);
+        spawn_compat_blur_update(&self.paths, &scene.preview, &self.global_config.blur);
         if self.state.placeholder_cache {
             if let Some(spec) = cache_spec {
                 let splash_target = Some(SplashBinTarget {
@@ -1460,6 +1535,44 @@ impl ActorRunner {
             video_backend_stopped,
         })
     }
+
+    fn maybe_spawn_on_apply_hook(&self, kind: &str) {
+        let Some(cmd) = self.global_config.hooks.on_apply.clone() else {
+            return;
+        };
+        let (media, mode) = match self.state.engine {
+            EngineKind::Video => (
+                self.state.video_wallpaper.clone(),
+                self.state.video_mode.as_str(),
+            ),
+            EngineKind::Layered => (self.state.layered_wallpaper.clone(), "parallax"),
+            EngineKind::Full => (
+                self.state.current_wallpaper.clone(),
+                self.state.mode.as_str(),
+            ),
+            EngineKind::Simple => (self.state.current_wallpaper.clone(), "normal"),
+        };
+        let Some(media_path) = media else {
+            return;
+        };
+        let engine = self.state.engine.as_str().to_string();
+        let mode = mode.to_string();
+        let kind = kind.to_string();
+        let _ = thread::Builder::new()
+            .name("bgpicker-on-apply-hook".into())
+            .spawn(move || {
+                let status = Command::new("sh")
+                    .args(["-c", &cmd])
+                    .env("BGPICKER_MEDIA_PATH", media_path.as_os_str())
+                    .env("BGPICKER_MODE", &mode)
+                    .env("BGPICKER_ENGINE", &engine)
+                    .env("BGPICKER_KIND", &kind)
+                    .status();
+                if let Err(err) = status {
+                    log::warn!("BgPicker: on_apply hook failed: {err}");
+                }
+            });
+    }
 }
 
 fn read_self_smaps_kib() -> (u64, u64) {
@@ -1498,17 +1611,17 @@ fn backdrop_from_bool(on: bool) -> BackdropParallax {
 }
 
 trait PersistedStateExt {
-    fn current_video_available(&self, project_dir: &Path) -> Option<PathBuf>;
+    fn current_video_available(&self, videos_dir: &Path) -> Option<PathBuf>;
 }
 
 impl PersistedStateExt for PersistedState {
-    fn current_video_available(&self, project_dir: &Path) -> Option<PathBuf> {
+    fn current_video_available(&self, videos_dir: &Path) -> Option<PathBuf> {
         if let Some(ref saved) = self.video_wallpaper {
             if saved.is_file() {
                 return Some(saved.clone());
             }
         }
-        find_first_video(&project_dir.join("dynamic"))
+        find_first_video(videos_dir)
     }
 }
 
@@ -1519,14 +1632,16 @@ pub fn find_first_video(dir: &Path) -> Option<PathBuf> {
 
 /// Best-effort async update of `~/.cache/bgpicker/blur/*` and `~/.cache/current_swaybg_img`
 /// so external compositor tools (e.g. lockscreen) keep finding the blurred variant.
-fn spawn_compat_blur_update(paths: &BgPickerPaths, original: &Path) {
+fn spawn_compat_blur_update(paths: &BgPickerPaths, original: &Path, blur: &BlurSettings) {
     let blur_dir = paths.blur_cache_dir();
     let legacy_file = paths.legacy_swaybg_cache_file();
     let original = original.to_path_buf();
+    let compat_size = blur.compat_size.clone();
+    let compat_sigma = blur.compat_sigma;
     let _ = thread::Builder::new()
         .name("bgpicker-compat-blur".into())
         .spawn(move || {
-            let _ = update_compat_blur(&blur_dir, &legacy_file, &original);
+            let _ = update_compat_blur(&blur_dir, &legacy_file, &original, &compat_size, compat_sigma);
         });
 }
 
@@ -1646,9 +1761,17 @@ fn update_compat_blur(
     blur_dir: &Path,
     legacy_file: &Path,
     original: &Path,
+    compat_size: &str,
+    compat_sigma: f32,
 ) -> std::io::Result<()> {
-    let blur_size = std::env::var("BGPICKER_BLUR_SIZE").unwrap_or_else(|_| "1920x1080".into());
-    let blur_sigma = std::env::var("BGPICKER_BLUR_SIGMA").unwrap_or_else(|_| "20".into());
+    let blur_size = std::env::var("BGPICKER_BLUR_SIZE").unwrap_or_else(|_| compat_size.to_string());
+    let blur_sigma = std::env::var("BGPICKER_BLUR_SIGMA").unwrap_or_else(|_| {
+        if compat_sigma.fract() == 0.0 {
+            format!("{compat_sigma:.0}")
+        } else {
+            format!("{compat_sigma}")
+        }
+    });
     fs::create_dir_all(blur_dir)?;
 
     let meta = fs::metadata(original)?;

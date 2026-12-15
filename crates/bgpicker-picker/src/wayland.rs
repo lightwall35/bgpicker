@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use bgpicker_core::protocol::BackdropOverride;
 use bgpicker_core::{
-    BgPickerConfig, BgPickerPaths, CatalogBundle, DaemonStatus, EngineKind,
-    IpcClient, ModeAction, PersistedState, PickerCommand, Request, Response, ResponseData,
-    TransitionType, VideoMode, VideoModeAction, WallpaperMode,
+    effective_transition_type, load_persisted_with_startup, BgPickerPaths, CatalogBundle,
+    DaemonStatus, EngineKind, GlobalConfig, IpcClient, ModeAction, PickerCommand, Request,
+    Response, ResponseData, TransitionType, VideoMode, VideoModeAction, WallpaperMode,
 };
 use bgpicker_gfx::{EglContext, compute_scaled_size};
 use calloop::channel::{self, Sender as CalloopSender};
@@ -67,8 +67,8 @@ use crate::ipc::{
 };
 use crate::render::{PickerError, PickerRenderer};
 use crate::state::{
-    DaemonStateSnapshot, KeyCode, KeyInput, Modifiers, MouseButton, Page, PickerActionOut,
-    PickerConfig, PickerInput, PickerUi,
+    CarouselMode, DaemonStateSnapshot, KeyCode, KeyInput, Modifiers, MouseButton, Page,
+    PickerActionOut, PickerConfig, PickerInput, PickerUi,
 };
 use crate::text::TextAtlas;
 use crate::thumbs::{ThumbnailCache, ThumbnailCacheConfig};
@@ -352,7 +352,8 @@ enum DaemonEvent {
 
 struct DaemonBridge {
     client: IpcClient,
-    project_dir: PathBuf,
+    image_dir: PathBuf,
+    video_dir: PathBuf,
     event_tx: CalloopSender<DaemonEvent>,
     mutation_tx: Option<std_mpsc::Sender<DaemonMutationJob>>,
     mutation_worker: Option<JoinHandle<()>>,
@@ -363,7 +364,8 @@ struct DaemonBridge {
 impl DaemonBridge {
     fn new(
         daemon_socket: PathBuf,
-        project_dir: PathBuf,
+        image_dir: PathBuf,
+        video_dir: PathBuf,
         event_tx: CalloopSender<DaemonEvent>,
     ) -> Self {
         let client = IpcClient::new(daemon_socket).with_timeout(DAEMON_MUTATION_TIMEOUT);
@@ -448,7 +450,8 @@ impl DaemonBridge {
 
         Self {
             client,
-            project_dir,
+            image_dir,
+            video_dir,
             event_tx,
             mutation_tx: Some(mutation_tx),
             mutation_worker,
@@ -468,8 +471,8 @@ impl DaemonBridge {
             return;
         }
         let client = self.client.clone().with_timeout(DAEMON_CATALOG_TIMEOUT);
-        let image_dir = self.project_dir.join("wallpapers");
-        let video_dir = self.project_dir.join("dynamic");
+        let image_dir = self.image_dir.clone();
+        let video_dir = self.video_dir.clone();
         let tx = self.event_tx.clone();
 
         *in_flight = thread::Builder::new()
@@ -555,13 +558,14 @@ fn status_to_snapshot(st: &DaemonStatus, local_busy: bool) -> DaemonStateSnapsho
 }
 
 fn fallback_snapshot_from_disk(paths: &BgPickerPaths) -> DaemonStateSnapshot {
-    let persisted = PersistedState::load(paths);
-    let cfg = BgPickerConfig::load(&paths.settings_file()).unwrap_or_default();
+    let cfg = GlobalConfig::load_from_paths(paths).unwrap_or_default();
+    let persisted = load_persisted_with_startup(paths, &cfg.startup);
+    let transition_type = effective_transition_type(paths, &cfg);
     DaemonStateSnapshot {
         engine: persisted.engine,
         wallpaper_mode: persisted.mode,
         video_mode: persisted.video_mode,
-        transition_type: cfg.transition.transition_type,
+        transition_type,
         current_wallpaper: persisted
             .current_wallpaper
             .map(|p| p.to_string_lossy().into_owned())
@@ -1727,23 +1731,37 @@ pub fn run_overlay(
     let text = TextAtlas::new_system();
     let thumbs = ThumbnailCache::new(ThumbnailCacheConfig::default());
 
-    // 4. Configure PickerUi with project directories and initial daemon state.
-    let wallpaper_folder = opts
-        .project_dir
-        .join("wallpapers")
-        .to_string_lossy()
-        .into_owned();
-    let video_folder = opts
-        .project_dir
-        .join("dynamic")
-        .to_string_lossy()
-        .into_owned();
+    // 4. Configure PickerUi with GlobalConfig + project directories and initial daemon state.
+    let global_cfg = GlobalConfig::load_from_paths(&paths).unwrap_or_default();
+    let media_dirs = global_cfg.media_dirs(&paths, &opts.project_dir);
+    let wallpaper_folder = media_dirs.wallpapers_dir.to_string_lossy().into_owned();
+    let video_folder = media_dirs.videos_dir.to_string_lossy().into_owned();
+    let carousel_mode = if global_cfg.picker.carousel_mode == "standard" {
+        CarouselMode::Standard
+    } else {
+        CarouselMode::Wrap
+    };
     let ui_cfg = PickerConfig {
+        carousel_mode,
+        overlay_opacity: global_cfg.picker.overlay_opacity,
+        corner_radius: global_cfg.picker.corner_radius,
+        item_width: global_cfg.picker.item_width,
+        item_height: global_cfg.picker.item_height,
+        border_width: global_cfg.picker.border_width,
+        skew_factor: global_cfg.picker.skew_factor,
+        selected_scale: global_cfg.picker.selected_scale,
+        base_scale: global_cfg.picker.base_scale,
+        expand_selected: global_cfg.picker.expand_selected,
+        expand_multiplier: global_cfg.picker.expand_multiplier,
+        enable_hold_expand: global_cfg.picker.enable_hold_expand,
+        hold_expand_ratio: global_cfg.picker.hold_expand_ratio,
+        hold_delay_s: global_cfg.picker.hold_delay_s,
+        page_travel: global_cfg.picker.page_travel,
+        wheel_threshold: global_cfg.picker.wheel_threshold,
         shell_settings_hint: format!("Place your wallpapers in:\n{wallpaper_folder}"),
         wallpaper_folder,
         video_folder,
         has_wallpaper_configured: true,
-        ..PickerConfig::default()
     };
     let mut ui = PickerUi::new(ui_cfg, 1920.0, 1080.0);
     let _ = ui.handle_input(PickerInput::SetDaemonState(initial_snapshot.clone()));
@@ -1757,7 +1775,8 @@ pub fn run_overlay(
     let (daemon_tx, daemon_rx) = channel::channel::<DaemonEvent>();
     let daemon = DaemonBridge::new(
         opts.daemon_socket.clone(),
-        opts.project_dir.clone(),
+        media_dirs.wallpapers_dir,
+        media_dirs.videos_dir,
         daemon_tx,
     );
 

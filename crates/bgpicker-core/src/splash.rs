@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use crate::catalog::{
     cached_startup_placeholder_path, cached_video_thumbnail_path, list_videos_sorted,
 };
+use crate::global_config::GlobalConfig;
 use crate::paths::{atomic_write, BgPickerPaths, EngineKind, PersistedState};
 
 pub const SPLASH_BIN_MAGIC: &[u8; 4] = b"BGPX";
@@ -312,7 +313,11 @@ fn layered_scene_layer01(dir: &Path) -> Option<PathBuf> {
     first_layer
 }
 
-fn resolve_layered_scene_dir(project_dir: &Path, persisted: &PersistedState) -> Option<PathBuf> {
+fn resolve_layered_scene_dir(
+    layered_dir: &Path,
+    project_dir: &Path,
+    persisted: &PersistedState,
+) -> Option<PathBuf> {
     if let Some(ref saved) = persisted.layered_wallpaper {
         let candidate = if saved.is_dir() {
             Some(saved.clone())
@@ -325,7 +330,7 @@ fn resolve_layered_scene_dir(project_dir: &Path, persisted: &PersistedState) -> 
                 .and_then(|name| {
                     let root = project_dir.canonicalize().ok()?;
                     let parent = saved.parent()?.canonicalize().ok()?;
-                    (root == parent).then(|| root.join("layered").join(name))
+                    (root == parent).then(|| layered_dir.join(name))
                 })
                 .filter(|p| p.is_dir())
         };
@@ -337,7 +342,7 @@ fn resolve_layered_scene_dir(project_dir: &Path, persisted: &PersistedState) -> 
     }
 
     let mut dirs = BTreeSet::new();
-    if let Ok(entries) = fs::read_dir(project_dir.join("layered")) {
+    if let Ok(entries) = fs::read_dir(layered_dir) {
         for entry in entries.flatten() {
             if entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
@@ -353,12 +358,13 @@ fn resolve_layered_scene_dir(project_dir: &Path, persisted: &PersistedState) -> 
     dirs.into_iter().find(|d| layered_scene_layer01(d).is_some())
 }
 
-/// Resolves the representative preview image (composite or layer 01) for the active layered scene.
-pub fn resolve_layered_preview_image(
+/// Resolves the representative preview image (composite or layer 01) inside `layered_dir`.
+pub fn resolve_layered_preview_image_in(
+    layered_dir: &Path,
     project_dir: &Path,
     persisted: &PersistedState,
 ) -> Option<PathBuf> {
-    let dir = resolve_layered_scene_dir(project_dir, persisted)?;
+    let dir = resolve_layered_scene_dir(layered_dir, project_dir, persisted)?;
     for name in [
         "preview-composite.jpg",
         "preview-composite.png",
@@ -373,12 +379,23 @@ pub fn resolve_layered_preview_image(
     layered_scene_layer01(&dir)
 }
 
+/// Resolves the representative preview image (composite or layer 01) for the active layered scene.
+pub fn resolve_layered_preview_image(
+    project_dir: &Path,
+    persisted: &PersistedState,
+) -> Option<PathBuf> {
+    resolve_layered_preview_image_in(&project_dir.join("layered"), project_dir, persisted)
+}
+
 /// Resolves the foreground and overview backdrop placeholder images from persisted state.
 pub fn resolve_startup_placeholders(
     paths: &BgPickerPaths,
     project_dir: &Path,
     persisted: &PersistedState,
 ) -> (Option<PathBuf>, Option<PathBuf>) {
+    let media_dirs = GlobalConfig::load_from_paths(paths)
+        .unwrap_or_default()
+        .media_dirs(paths, project_dir);
     let static_wp = persisted
         .current_wallpaper
         .as_ref()
@@ -400,7 +417,7 @@ pub fn resolve_startup_placeholders(
                 .as_ref()
                 .filter(|p| p.is_file())
                 .cloned()
-                .or_else(|| list_videos_sorted(&project_dir.join("dynamic")).into_iter().next());
+                .or_else(|| list_videos_sorted(&media_dirs.videos_dir).into_iter().next());
             video
                 .and_then(|v| {
                     if persisted.placeholder_cache {
@@ -412,14 +429,18 @@ pub fn resolve_startup_placeholders(
                 })
                 .or(static_wp)
         }
-        EngineKind::Layered => resolve_layered_preview_image(project_dir, persisted).map(|preview| {
-            if persisted.placeholder_cache {
-                cached_startup_placeholder_path(&preview, &paths.cache_dir, false)
-                    .unwrap_or(preview)
-            } else {
-                preview
-            }
-        }),
+        EngineKind::Layered => {
+            resolve_layered_preview_image_in(&media_dirs.layered_dir, project_dir, persisted).map(
+                |preview| {
+                    if persisted.placeholder_cache {
+                        cached_startup_placeholder_path(&preview, &paths.cache_dir, false)
+                            .unwrap_or(preview)
+                    } else {
+                        preview
+                    }
+                },
+            )
+        }
         EngineKind::Simple => None,
     };
 

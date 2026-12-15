@@ -103,6 +103,7 @@ enum RecordedRenderOp {
     },
     UpdateSettings {
         zoom: f32,
+        blur_passes: u32,
     },
 }
 
@@ -248,13 +249,14 @@ impl RendererBackend for MockRenderer {
     fn update_settings(
         &self,
         parallax: ParallaxSettings,
-        _kawase: KawaseSettings,
+        kawase: KawaseSettings,
     ) -> Result<(), String> {
         self.ops
             .lock()
             .unwrap()
             .push(RecordedRenderOp::UpdateSettings {
                 zoom: parallax.zoom,
+                blur_passes: kawase.passes,
             });
         Ok(())
     }
@@ -3563,4 +3565,226 @@ fn layered_supports_backdrop_parallax_and_startup_placeholders() {
     )));
 
     daemon.shutdown();
+}
+
+#[test]
+fn config_toml_hot_reload_state_separation_custom_paths_and_hooks() {
+    let tmp = TempDir::new("config-toml-e2e");
+    let paths = isolated_paths(tmp.path());
+    let proj = tmp.path().join("project");
+    fs::create_dir_all(&proj).unwrap();
+
+    let custom_walls = tmp.path().join("my-walls");
+    let custom_vids = tmp.path().join("my-vids");
+    let custom_layered = tmp.path().join("my-layered");
+    fs::create_dir_all(&custom_walls).unwrap();
+    fs::create_dir_all(&custom_vids).unwrap();
+    fs::create_dir_all(custom_layered.join("sceneA")).unwrap();
+    let wp_path = custom_walls.join("wall.png");
+    write_tiny_png(&wp_path);
+    write_tiny_png(&custom_layered.join("sceneA/01-back.png"));
+    write_tiny_png(&custom_layered.join("sceneA/02-front.png"));
+
+    let hook_out = tmp.path().join("hook-env.txt");
+    let hook_cmd = format!(
+        "printf '%s|%s|%s' \"$BGPICKER_KIND\" \"$BGPICKER_MEDIA_PATH\" \"$BGPICKER_ENGINE\" > '{}'",
+        hook_out.display()
+    );
+    let toml_initial = format!(
+        "# user comments kept\n\
+         [paths]\n\
+         wallpapers_dir = {:?}\n\
+         videos_dir = {:?}\n\
+         layered_dir = {:?}\n\
+         [parallax]\n\
+         zoom = 1.25\n\
+         [blur]\n\
+         passes = 5\n\
+         [transition]\n\
+         type = \"strips\"\n\
+         [hooks]\n\
+         on_apply = {:?}\n",
+        custom_walls,
+        custom_vids,
+        custom_layered,
+        hook_cmd
+    );
+    fs::create_dir_all(&paths.config_dir).unwrap();
+    fs::write(paths.config_file(), &toml_initial).unwrap();
+
+    let renderer = Arc::new(MockRenderer::new());
+    let mut daemon = DaemonInstance::start_with_backends(
+        DaemonOptions {
+            paths: paths.clone(),
+            project_dir: proj.clone(),
+            restore_on_start: false,
+            enable_niri: false,
+            enable_settings_watch: true,
+        },
+        renderer.clone(),
+        Arc::new(MockVideo::new()),
+    )
+    .unwrap();
+    let client = IpcClient::new(daemon.socket_path());
+
+    // Initial settings synced blur passes & zoom.
+    let init_ops = renderer.take_ops();
+    assert!(init_ops.iter().any(|op| matches!(
+        op,
+        RecordedRenderOp::UpdateSettings { zoom, blur_passes: 5 } if (*zoom - 1.25).abs() < 1e-4
+    )));
+
+    // Custom [paths] used by Catalog & LayeredCatalog when dirs are omitted.
+    let cat = match client
+        .call(&Request::Catalog {
+            image_dir: None,
+            video_dir: None,
+        })
+        .unwrap()
+        .data
+        .unwrap()
+    {
+        ResponseData::Catalog(b) => b,
+        other => panic!("unexpected catalog payload: {other:?}"),
+    };
+    assert_eq!(cat.images.len(), 1);
+    assert_eq!(cat.images[0].file_name, "wall.png");
+    let lcat = match client.call(&Request::LayeredCatalog).unwrap().data.unwrap() {
+        ResponseData::Catalog(b) => b,
+        other => panic!("unexpected layered catalog payload: {other:?}"),
+    };
+    assert_eq!(lcat.images.len(), 1);
+    assert_eq!(lcat.images[0].file_name, "sceneA");
+
+    // SetTransition writes state/transition without touching config.toml.
+    assert!(client
+        .call(&Request::SetTransition {
+            transition_type: TransitionType::Curtain,
+        })
+        .unwrap()
+        .ok);
+    assert_eq!(fs::read_to_string(paths.config_file()).unwrap(), toml_initial);
+    assert_eq!(
+        fs::read_to_string(paths.transition_state_file()).unwrap().trim(),
+        "curtain"
+    );
+
+    // ApplyStatic runs [hooks].on_apply in background.
+    assert!(client
+        .call(&Request::ApplyStatic {
+            path: wp_path.clone(),
+            mode: Some(WallpaperMode::Normal),
+            instant: false,
+            backdrop: BackdropOverride::Auto,
+        })
+        .unwrap()
+        .ok);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !hook_out.is_file() {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let hook_text = fs::read_to_string(&hook_out).expect("on_apply hook wrote output");
+    assert!(hook_text.starts_with("static|"));
+    assert!(hook_text.ends_with("|full"));
+
+    // Invalid config.toml edit keeps active valid config & surfaces error without crashing.
+    fs::write(paths.config_file(), "[parallax\nbroken = ").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut err_seen = false;
+    while Instant::now() < deadline {
+        if let Some(ResponseData::Status(st)) = client.call(&Request::Status).unwrap().data {
+            if st.error.is_some() {
+                assert!((st.parallax.zoom - 1.25).abs() < 1e-4);
+                err_seen = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(err_seen, "expected invalid TOML warning in status.error");
+
+    // Fixing config.toml hot-reloads via inotify and clears error.
+    let toml_updated = toml_initial.replace("zoom = 1.25", "zoom = 1.45").replace("passes = 5", "passes = 7");
+    fs::write(paths.config_file(), &toml_updated).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut updated = false;
+    while Instant::now() < deadline {
+        if let Some(ResponseData::Status(st)) = client.call(&Request::Status).unwrap().data {
+            if st.error.is_none() && (st.parallax.zoom - 1.45).abs() < 1e-4 {
+                updated = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(updated, "expected inotify hot reload of updated config.toml");
+    assert!(renderer.take_ops().iter().any(|op| matches!(
+        op,
+        RecordedRenderOp::UpdateSettings { zoom, blur_passes: 7 } if (*zoom - 1.45).abs() < 1e-4
+    )));
+
+    daemon.shutdown();
+}
+
+#[test]
+fn ctl_config_subcommands_parse_and_execute() {
+    use bgpicker_daemon::ctl::{execute, ConfigAction, CtlGlobalOpts};
+
+    assert_eq!(
+        parse_args(["config"]).unwrap().1,
+        CtlCommand::Config {
+            action: ConfigAction::Path,
+        }
+    );
+    assert_eq!(
+        parse_args(["config", "init", "--force"]).unwrap().1,
+        CtlCommand::Config {
+            action: ConfigAction::Init { force: true },
+        }
+    );
+    assert_eq!(
+        parse_args(["config", "check"]).unwrap().1,
+        CtlCommand::Config {
+            action: ConfigAction::Check,
+        }
+    );
+    assert_eq!(
+        parse_args(["config", "dump", "--json"]).unwrap().1,
+        CtlCommand::Config {
+            action: ConfigAction::Dump { json: true },
+        }
+    );
+
+    let tmp = TempDir::new("ctl-config");
+    let paths = isolated_paths(tmp.path());
+    fs::create_dir_all(&paths.config_dir).unwrap();
+    fs::write(paths.settings_file(), r#"{"transition":{"type":"strips"}}"#).unwrap();
+
+    // Execute via direct env-pointed binary? Test CLI parser + paths with execute using bgpicker-core/ctl.
+    let bin = env!("CARGO_BIN_EXE_bgpickerctl");
+    let run_cfg = |args: &[&str]| {
+        Command::new(bin)
+            .args(args)
+            .env("HOME", tmp.path().join("home"))
+            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+            .env("XDG_CACHE_HOME", tmp.path().join("cache"))
+            .env("XDG_STATE_HOME", tmp.path().join("state"))
+            .env("XDG_RUNTIME_DIR", tmp.path().join("runtime"))
+            .output()
+            .unwrap()
+    };
+
+    let init_out = run_cfg(&["config", "init"]);
+    assert!(init_out.status.success(), "{init_out:?}");
+    let created = fs::read_to_string(paths.config_file()).unwrap();
+    assert!(created.contains("type = \"strips\""));
+
+    let check_out = run_cfg(&["config", "check"]);
+    assert!(check_out.status.success(), "{check_out:?}");
+    let dump_out = run_cfg(&["config", "dump", "--json"]);
+    assert!(dump_out.status.success(), "{dump_out:?}");
+    let parsed: serde_json::Value = serde_json::from_slice(&dump_out.stdout).unwrap();
+    assert_eq!(parsed["transition"]["type"], "strips");
+
+    let _ = (execute, CtlGlobalOpts { socket: None, project_dir: None });
 }

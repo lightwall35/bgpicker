@@ -24,8 +24,8 @@ impl Scene {
         })
     }
 
-    /// Resolves a saved path from the old project layout after its scene is moved.
-    pub fn load_for_project(project: &Path, path: &Path) -> Result<Self, String> {
+    /// Resolves a saved path from the old project layout or relative scene name against `layered_dir`.
+    pub fn load_for_project(project: &Path, layered_dir: &Path, path: &Path) -> Result<Self, String> {
         let migrated = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -34,18 +34,24 @@ impl Scene {
             .and_then(|name| {
                 let root = project.canonicalize().ok()?;
                 let parent = path.parent()?.canonicalize().ok()?;
-                (root == parent).then(|| root.join("layered").join(name))
+                (root == parent).then(|| layered_dir.join(name))
             });
         if let Some(migrated) = migrated.filter(|path| path.is_dir()) {
             return Self::load(&migrated);
+        }
+        if !path.exists() && path.components().count() == 1 {
+            let direct = layered_dir.join(path);
+            if direct.is_dir() {
+                return Self::load(&direct);
+            }
         }
         Self::load(path)
     }
 }
 
-/// Discovers immediate scene directories under the project's media root.
-pub(crate) fn candidate_paths(root: &Path) -> BTreeSet<PathBuf> {
-    fs::read_dir(root.join("layered"))
+/// Discovers immediate scene directories under `layered_dir`.
+pub(crate) fn candidate_paths(layered_dir: &Path) -> BTreeSet<PathBuf> {
+    fs::read_dir(layered_dir)
         .into_iter()
         .flatten()
         .flatten()
@@ -56,8 +62,8 @@ pub(crate) fn candidate_paths(root: &Path) -> BTreeSet<PathBuf> {
         .collect()
 }
 
-pub(crate) fn build_catalog(root: &Path, cache_dir: &Path) -> CatalogBundle {
-    let images = candidate_paths(root)
+pub(crate) fn build_catalog(layered_dir: &Path, cache_dir: &Path) -> CatalogBundle {
+    let images = candidate_paths(layered_dir)
         .into_iter()
         .filter_map(|path| {
             let scene = Scene::load(&path).ok()?;

@@ -4,10 +4,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use bgpicker_core::niri::{NiriClientConfig, NiriWatcher};
-use bgpicker_core::paths::{BgPickerPaths, EngineKind, PersistedState};
+use bgpicker_core::paths::{BgPickerPaths, EngineKind};
 use bgpicker_core::protocol::Request;
 use bgpicker_core::splash::trace_startup;
-use bgpicker_core::{is_splash_lock_held, resolve_startup_placeholders};
+use bgpicker_core::{
+    is_splash_lock_held, load_persisted_with_startup, resolve_startup_placeholders, GlobalConfig,
+};
 use bgpicker_gfx::StartupSplashSpec;
 
 use crate::actor::{DaemonActor, DaemonActorHandle};
@@ -61,7 +63,8 @@ fn resolve_in_process_splash(opts: &DaemonOptions) -> Option<StartupSplashSpec> 
     {
         return None;
     }
-    let persisted = PersistedState::load(&opts.paths);
+    let cfg = GlobalConfig::load_from_paths(&opts.paths).unwrap_or_default();
+    let persisted = load_persisted_with_startup(&opts.paths, &cfg.startup);
     if !persisted.startup_placeholder
         || persisted.engine == EngineKind::Simple
         || is_splash_lock_held(&opts.paths)
@@ -91,7 +94,11 @@ impl DaemonInstance {
         let renderer: Arc<dyn RendererBackend> =
             Arc::new(GfxRendererBackend::connect_with_splash(splash)?);
         trace_startup("renderer_ready", "");
-        let video: Arc<dyn VideoBackend> = Arc::new(RealVideoBackend::new(Arc::clone(&renderer)));
+        let cfg = GlobalConfig::load_from_paths(&opts.paths).unwrap_or_default();
+        let video: Arc<dyn VideoBackend> = Arc::new(RealVideoBackend::with_settings(
+            Arc::clone(&renderer),
+            cfg.video,
+        ));
         Self::start_with_backends(opts, renderer, video)
     }
 
@@ -122,9 +129,13 @@ impl DaemonInstance {
 
         let settings_watch = if opts.enable_settings_watch {
             let watch_actor = actor_handle.clone();
-            match SettingsWatcher::spawn(&opts.paths.settings_file(), move || {
-                watch_actor.notify_settings_changed();
-            }) {
+            match SettingsWatcher::spawn_for_names(
+                &opts.paths.config_dir,
+                &["config.toml", "settings.json"],
+                move || {
+                    watch_actor.notify_settings_changed();
+                },
+            ) {
                 Ok(w) => Some(w),
                 Err(err) => {
                     log::warn!("BgPicker: settings watcher disabled: {err}");

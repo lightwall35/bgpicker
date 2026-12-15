@@ -35,14 +35,6 @@ impl Page {
             Self::Layered => 2,
         }
     }
-
-    fn adjacent(self, forward: bool) -> Option<Self> {
-        const PAGES: [Page; 3] = [Page::Static, Page::Video, Page::Layered];
-        let index = self
-            .index()
-            .checked_add_signed(if forward { 1 } else { -1 })?;
-        PAGES.get(index).copied()
-    }
 }
 
 /// Carousel index wrapping behavior (`Carousel.qml::_carouselMode`).
@@ -696,6 +688,8 @@ pub struct PickerUi {
     layered: Vec<MediaEntry>,
     active_entries: Vec<MediaEntry>,
     catalog_errors: [String; 2],
+    catalog_received: [bool; 2],
+    user_pinned_page: bool,
     current_index: usize,
     remembered_selection: [Option<String>; 3],
 
@@ -781,6 +775,8 @@ impl PickerUi {
             layered: Vec::new(),
             active_entries: Vec::new(),
             catalog_errors: Default::default(),
+            catalog_received: [false, false],
+            user_pinned_page: false,
             current_index: 0,
             remembered_selection: [None, None, None],
             daemon: DaemonStateSnapshot::default(),
@@ -1170,21 +1166,25 @@ impl PickerUi {
             }
             PickerInput::SetCatalog { images, videos } => {
                 self.catalog_errors[0].clear();
+                self.catalog_received[0] = true;
                 self.images = images.iter().map(MediaEntry::from_catalog).collect();
                 self.videos = videos.iter().map(MediaEntry::from_catalog).collect();
-                if !self.is_layered() {
+                if !self.reconcile_page_after_catalog() && !self.is_layered() {
                     self.refresh_active_catalog();
                 }
             }
             PickerInput::SetLayeredCatalog(scenes) => {
                 self.catalog_errors[1].clear();
+                self.catalog_received[1] = true;
                 self.layered = scenes.iter().map(MediaEntry::from_catalog).collect();
-                if self.is_layered() {
+                if !self.reconcile_page_after_catalog() && self.is_layered() {
                     self.refresh_active_catalog();
                 }
             }
             PickerInput::CatalogError { layered, message } => {
                 self.catalog_errors[usize::from(layered)] = message;
+                self.catalog_received[usize::from(layered)] = true;
+                let _ = self.reconcile_page_after_catalog();
                 self.dirty = true;
             }
             PickerInput::SetDaemonState(snapshot) => {
@@ -1797,6 +1797,80 @@ impl PickerUi {
         self.drag_velocity_px_s = 0.0;
     }
 
+    fn is_page_catalog_loaded(&self, page: Page) -> bool {
+        match page {
+            Page::Static | Page::Video => self.catalog_received[0],
+            Page::Layered => self.catalog_received[1],
+        }
+    }
+
+    fn first_non_empty_page(&self) -> Option<Page> {
+        [Page::Static, Page::Video, Page::Layered]
+            .into_iter()
+            .find(|&p| !self.page_entries(p).is_empty())
+    }
+
+    fn next_non_empty_page(&self, from: Page, forward: bool) -> Option<Page> {
+        const PAGES: [Page; 3] = [Page::Static, Page::Video, Page::Layered];
+        let mut idx = from.index() as isize;
+        let step = if forward { 1 } else { -1 };
+        loop {
+            idx += step;
+            let &candidate = usize::try_from(idx).ok().and_then(|i| PAGES.get(i))?;
+            if !self.page_entries(candidate).is_empty() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    fn resolve_open_page(&self) -> Page {
+        let preferred = Self::initial_page_for_engine(self.daemon.engine);
+        if !self.page_entries(preferred).is_empty() {
+            return preferred;
+        }
+        if !self.is_page_catalog_loaded(preferred) {
+            return preferred;
+        }
+        if let Some(first) = self.first_non_empty_page() {
+            return first;
+        }
+        if self.catalog_received == [true, true] {
+            return Page::Static;
+        }
+        preferred
+    }
+
+    fn reconcile_page_after_catalog(&mut self) -> bool {
+        if !self.visible || self.closing {
+            return false;
+        }
+        let next = if !self.user_pinned_page {
+            self.resolve_open_page()
+        } else if self.page_entries(self.page).is_empty() {
+            if let Some(first) = self.first_non_empty_page() {
+                first
+            } else if self.catalog_received == [true, true] {
+                Page::Static
+            } else {
+                self.page
+            }
+        } else {
+            self.page
+        };
+        if next == self.page {
+            return false;
+        }
+        self.page = next;
+        self.page_animating = false;
+        self.outgoing_cards.clear();
+        self.outgoing_page = None;
+        self.page_progress.snap(1.0);
+        self.rebuild_active_entries(true);
+        self.sync_selector_targets(true);
+        self.dirty = true;
+        true
+    }
+
     fn initial_page_for_engine(engine: EngineKind) -> Page {
         match engine {
             EngineKind::Video => Page::Video,
@@ -1850,7 +1924,8 @@ impl PickerUi {
 
         self.visible = true;
         self.closing = false;
-        self.page = Self::initial_page_for_engine(self.daemon.engine);
+        self.user_pinned_page = false;
+        self.page = self.resolve_open_page();
         self.reset_drag_state();
         self.remembered_selection = [None, None, None];
         self.search_text.clear();
@@ -2202,7 +2277,7 @@ impl PickerUi {
     }
 
     fn step_page(&mut self, forward: bool) {
-        if let Some(target) = self.page.adjacent(forward) {
+        if let Some(target) = self.next_non_empty_page(self.page, forward) {
             self.request_page_switch(target);
         }
     }
@@ -2218,6 +2293,11 @@ impl PickerUi {
         {
             return false;
         }
+        let target_empty = self.page_entries(target).is_empty();
+        if target_empty && (self.first_non_empty_page().is_some() || target != Page::Static) {
+            return false;
+        }
+        self.user_pinned_page = true;
         if let Some(entry) = self.current_entry() {
             self.remembered_selection[self.page.index()] = Some(entry.original_path.clone());
         }
