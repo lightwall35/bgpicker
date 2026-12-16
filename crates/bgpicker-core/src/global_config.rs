@@ -572,7 +572,7 @@ impl GlobalConfig {
              compat_sigma = {:.1}\n\
              \n\
              [transition]\n\
-             # Supported: fade | wipe | wave | grow | outer | strips | curtain | random | none\n\
+             # Supported: fade | wipe | wave | grow | outer | strips | curtain | bubble | flip | tiles | slice | card | iris | random | none\n\
              {transition_type_line}\n\
              duration_ms = {}\n\
              fps = {}\n\

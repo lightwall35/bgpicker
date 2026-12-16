@@ -309,7 +309,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
             elif [[ $# -eq 2 ]]; then
                 exec "$CTL" transition "$2"
             else
-                echo "Usage: $0 transition [fade|wipe|wave|grow|outer|strips|curtain|random|none]" >&2
+                echo "Usage: $0 transition [fade|wipe|wave|grow|outer|strips|curtain|bubble|flip|tiles|slice|card|iris|random|none]" >&2
                 exit 1
             fi
             ;;

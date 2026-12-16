@@ -275,7 +275,7 @@ where
                     transition_type: Some(kind),
                 }
             }
-            _ => return Err("usage: bgpickerctl transition [fade|wipe|wave|grow|outer|strips|curtain|random|none]".into()),
+            _ => return Err("usage: bgpickerctl transition [fade|wipe|wave|grow|outer|strips|curtain|bubble|flip|tiles|slice|card|iris|random|none]".into()),
         },
         "config" => parse_config(rest)?,
         "reload-settings" => {
@@ -741,7 +741,7 @@ Commands:
   apply-video [normal|parallax|toggle] [path] [--keep-backdrop | --backdrop <on|off|keep>]
   video [status|normal|parallax [path]|next] [--keep-backdrop | --backdrop <on|off|keep>]
   engine [status|full|simple|video|layered|toggle]
-  transition [fade|wipe|wave|grow|outer|strips|curtain|random|none]
+  transition [fade|wipe|wave|grow|outer|strips|curtain|bubble|flip|tiles|slice|card|iris|random|none]
   config {path|init [--force]|check|dump [--json]}
   reload-settings
   catalog [--images <dir>] [--videos <dir>]

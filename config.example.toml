@@ -25,14 +25,14 @@ compat_size = "1920x1080"
 compat_sigma = 20.0
 
 [transition]
-# Supported: fade | wipe | wave | grow | outer | strips | curtain | random | none
+# Supported: fade | wipe | wave | grow | outer | strips | curtain | bubble | flip | tiles | slice | card | iris | random | none
 # type = "fade"
 duration_ms = 800
 fps = 60
 angle = 45.0
 position = [0.500, 0.500]
 wave = [20.0, 20.0]
-random_pool = ["fade", "wipe", "wave", "grow", "outer", "strips", "curtain"]
+random_pool = ["fade", "wipe", "wave", "grow", "outer", "strips", "curtain", "bubble", "flip", "tiles", "slice", "card", "iris"]
 
 [picker]
 # carousel_mode: "wrap" (infinite loop) | "standard" (bounded)

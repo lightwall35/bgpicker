@@ -72,6 +72,12 @@ pub enum TransitionEffect {
     Outer,
     Strips,
     Curtain,
+    Bubble,
+    Flip,
+    Tiles,
+    Slice,
+    Card,
+    Iris,
     None,
 }
 
@@ -88,13 +94,29 @@ impl TransitionEffect {
             Self::None => 5,
             Self::Strips => 6,
             Self::Curtain => 7,
+            Self::Bubble => 8,
+            Self::Flip => 9,
+            Self::Tiles => 10,
+            Self::Slice => 11,
+            Self::Card => 12,
+            Self::Iris => 13,
         }
     }
 
-    /// Returns `true` when the shader applies its own per-strip easing over linear time `0..1`.
+    /// Returns `true` when the shader applies its own per-layer easing over linear time `0..1`.
     #[inline]
     pub const fn uses_linear_progress(self) -> bool {
-        matches!(self, Self::Strips | Self::Curtain)
+        matches!(
+            self,
+            Self::Strips
+                | Self::Curtain
+                | Self::Bubble
+                | Self::Flip
+                | Self::Tiles
+                | Self::Slice
+                | Self::Card
+                | Self::Iris
+        )
     }
 
     pub fn from_name(name: &str) -> Self {
@@ -106,6 +128,12 @@ impl TransitionEffect {
             "outer" => Self::Outer,
             "strips" => Self::Strips,
             "curtain" => Self::Curtain,
+            "bubble" => Self::Bubble,
+            "flip" => Self::Flip,
+            "tiles" => Self::Tiles,
+            "slice" => Self::Slice,
+            "card" => Self::Card,
+            "iris" => Self::Iris,
             "none" => Self::None,
             _ => Self::Fade,
         }

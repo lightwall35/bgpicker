@@ -47,6 +47,12 @@ pub fn to_gfx_transition(t: ResolvedTransition) -> TransitionSpec {
         bgpicker_core::TransitionType::Outer => TransitionEffect::Outer,
         bgpicker_core::TransitionType::Strips => TransitionEffect::Strips,
         bgpicker_core::TransitionType::Curtain => TransitionEffect::Curtain,
+        bgpicker_core::TransitionType::Bubble => TransitionEffect::Bubble,
+        bgpicker_core::TransitionType::Flip => TransitionEffect::Flip,
+        bgpicker_core::TransitionType::Tiles => TransitionEffect::Tiles,
+        bgpicker_core::TransitionType::Slice => TransitionEffect::Slice,
+        bgpicker_core::TransitionType::Card => TransitionEffect::Card,
+        bgpicker_core::TransitionType::Iris => TransitionEffect::Iris,
         bgpicker_core::TransitionType::None => TransitionEffect::None,
     };
     TransitionSpec {

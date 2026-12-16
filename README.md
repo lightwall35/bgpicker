@@ -42,7 +42,7 @@ bgpickerctl mode [normal|parallax|toggle] [--keep-backdrop | --backdrop <on|off|
 bgpickerctl backdrop-parallax [on|off|toggle]
 bgpickerctl startup-placeholder [on|off|toggle]
 bgpickerctl placeholder-cache [on|off|toggle]
-bgpickerctl transition [fade|wipe|wave|grow|outer|strips|curtain|random|none]
+bgpickerctl transition [fade|wipe|wave|grow|outer|strips|curtain|bubble|flip|tiles|slice|card|iris|random|none]
 bgpickerctl engine [status|full|simple|video|toggle]
 bgpickerctl config {path|init [--force]|check|dump [--json]}
 bgpickerctl reload-settings
@@ -282,15 +282,22 @@ bgpickerctl picker close
 
 | 界面名称 | 配置值 | 效果 |
 | --- | --- | --- |
-| 淡化 | `fade` | 新旧壁纸淡入淡出 |
-| 斜扫 | `wipe` | 按角度扫过画面 |
-| 波浪 | `wave` | 波浪边缘扫过画面 |
-| 圆形展开 | `grow` | 从指定中心向外展开 |
-| 圆形收拢 | `outer` | 从外侧向中心收拢 |
-| 交错斜扫 | `strips` | 7 条水平带 14° 斜边左右交错扫入（带半透明磨砂拖尾） |
-| 斜条拉帘 | `curtain` | 9 条 14° 倾斜竖条上下交错拉开（带半透明磨砂拖尾） |
-| 随机 | `random` | 每次在前七种效果中随机选一种 |
-| 直接 | `none` | 立即更换 |
+| 轻褪 | `fade` | 新旧壁纸淡入淡出 |
+| 斜拭 | `wipe` | 按角度扫过画面 |
+| 涟漪 | `wave` | 波浪边缘扫过画面 |
+| 绽放 | `grow` | 从指定中心向外展开 |
+| 聚拢 | `outer` | 从外侧向中心收拢 |
+| 织幕 | `strips` | 7 条水平带 14° 斜边左右交错扫入（带半透明磨砂拖尾） |
+| 百叶 | `curtain` | 9 条 14° 倾斜竖条上下交错拉开（带半透明磨砂拖尾） |
+| 浮泡 | `bubble` | 3 层交错磨砂圆泡从焦点绽放并伴随高光小气泡飘起化环破灭 |
+| 翻转 | `flip` | 9 行方格按对角波浪做 3D 透视翻牌，旧图背面无缝翻出新图（缝隙透出半透明磨砂） |
+| 旋格 | `tiles` | 9 行圆角方块按对角波浪双图接力旋转缩放，旧图旋退同时新图旋入展开 |
+| 裁切 | `slice` | 17° 白色斜切刀光一刀劈开旧图，两半带半透明磨砂拖尾错位刚体飞散露出新图 |
+| 飞笺 | `card` | 旧图柔和缩小圆角化并浮起带投影，轻蓄力后倾斜 9° 向左甩出露出下方新图 |
+| 镜瞳 | `iris` | 相机七叶光圈从中心旋转 64° 展开，带 7 条叶片重叠投影、亮边与内阴影 |
+| 随机 | `random` | 每次在前十三种效果中随机选一种（可在 `config.toml` 用 `random_pool` 自定义） |
+
+> 如需关闭过渡动画，仍可在 `config.toml` 中设置 `type = "none"` 或通过 `bgpickerctl transition none` 切换。
 
 - **同面平滑模式切换**：普通（居中填充）与视差模式切换时，在同一个 EGL 表面内插值更新采样矩形与平移权重（`modeTransitionMs`，默认 `500` ms），无多渲染器交接闪烁。
 - **niri 事件驱动**：`bgpicker-daemon` 直接连接 `NIRI_SOCKET` 监听工作区与焦点窗口列变化，按每块输出独立计算视差进度并以 `OutCubic` 缓动推进动画；空闲时重置帧调度锚点并仅按需重绘，不会把闲置时长计入动画第 0 帧。
@@ -353,7 +360,7 @@ bgpickerctl config dump    # 查看当前生效的完整配置（支持 --json�
 ## 目录结构与开发验证
 
 - **`crates/bgpicker-core`**：XDG 路径与原子状态读写、配置规范化与随机效果解析、视差/几何数学、`niri` IPC 客户端、守护进程与选择器 JSON IPC 协议、媒体目录扫描与缩略图/垫图/`BGPX` 位图缓存工具。
-- **`crates/bgpicker-gfx`**：`smithay-client-toolkit` + `wayland-egl` + `glow` 双层渲染器（`bgpicker:wallpaper` / `bgpicker:backdrop`）、`splash` 进程内 pre-EGL `wl_shm` 开机垫图与无闪烁交接、换图着色器（`fade`/`wipe`/`wave`/`grow`/`outer`/`strips`/`curtain`，含跨模式旧画面 `old_mode_blend` 冻结）、图像空间缓存 3-pass `DualKawaseBlur` 与 `WaitPresented` 上屏同步。
+- **`crates/bgpicker-gfx`**：`smithay-client-toolkit` + `wayland-egl` + `glow` 双层渲染器（`bgpicker:wallpaper` / `bgpicker:backdrop`）、`splash` 进程内 pre-EGL `wl_shm` 开机垫图与无闪烁交接、换图着色器（`fade`/`wipe`/`wave`/`grow`/`outer`/`strips`/`curtain`/`bubble`/`flip`/`tiles`/`slice`/`card`/`iris`，含跨模式旧画面 `old_mode_blend` 冻结）、图像空间缓存 3-pass `DualKawaseBlur` 与 `WaitPresented` 上屏同步。
 - **`crates/bgpicker-video`**：基于 FFmpeg C FFI（`ffi/ffmpeg_shim.c`）的异步视频解码线程与三缓冲帧池，支持按当前渲染 GPU 自动匹配硬解优先级（NVIDIA EGL 优先 `CUDA`/`NVDEC` -> `VA-API`，核显/Mesa 优先 `VA-API` -> `CUDA`）、帧步调控制、双帧预热与首 4 帧背景预热。
 - **`crates/bgpicker-splash`**：兼容独立轻量 `wl_shm` 垫图 CLI（共享 `bgpicker-core` 的 `memfd`/`BGPX` 缓冲逻辑），支持 `--daemon` / `--ready-fd` 及 `BGPICKER_SPLASH` 覆盖测试。
 - **`crates/bgpicker-daemon`**：单线程序列化 Actor 状态机、`bgpicker-daemon` 守护进程与 `bgpickerctl` CLI、`inotify` 配置监听与按需选择器拉起。

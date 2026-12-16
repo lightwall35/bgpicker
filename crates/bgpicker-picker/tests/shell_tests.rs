@@ -15,8 +15,8 @@ use bgpicker_picker::ipc::{
     default_picker_response, is_picker_live, parse_cli_args,
 };
 use bgpicker_picker::wayland::{
-    DaemonMutationJob, map_key_event_to_input, map_pointer_button, resolve_mode_toggle_job,
-    resolve_picker_ipc_input, wayland_axis_to_qt_delta,
+    DaemonMutationJob, compute_drag_edge_wrap, map_key_event_to_input, map_pointer_button,
+    resolve_mode_toggle_job, resolve_picker_ipc_input, wayland_axis_to_qt_delta,
 };
 use bgpicker_picker::{
     DaemonStateSnapshot, KeyCode, KeyInput, Modifiers, MouseButton, Page, PickerActionOut,
@@ -666,4 +666,53 @@ fn picker_ipc_command_resolution_supports_animated_close_and_interruptible_reope
     }
     assert_eq!(acts, vec![PickerActionOut::Exit]);
     assert!(!ui.is_visible());
+}
+
+#[test]
+fn drag_edge_wrap_thresholds_and_hysteresis() {
+    let w = 1706.0;
+    let h = 1066.0;
+
+    // Interior positions do not wrap regardless of direction.
+    assert_eq!(compute_drag_edge_wrap(800.0, 500.0, w, h, -20.0), None);
+    assert_eq!(compute_drag_edge_wrap(8.0, 500.0, w, h, -5.0), None);
+    assert_eq!(compute_drag_edge_wrap(w - 8.0, 500.0, w, h, 5.0), None);
+
+    // Left edge (<= 2px) moving left or clamped at 0 wraps to right inset (w - 8px).
+    assert_eq!(
+        compute_drag_edge_wrap(1.5, 500.0, w, h, -3.0),
+        Some((w - 8.0, 500.0))
+    );
+    assert_eq!(
+        compute_drag_edge_wrap(0.0, 500.0, w, h, 0.0),
+        Some((w - 8.0, 500.0))
+    );
+    // Moving away from left edge does not bounce back.
+    assert_eq!(compute_drag_edge_wrap(1.0, 500.0, w, h, 4.0), None);
+
+    // Right edge (>= w - 2px) moving right or clamped wraps to left inset (8px).
+    assert_eq!(
+        compute_drag_edge_wrap(w - 1.0, 500.0, w, h, 2.5),
+        Some((8.0, 500.0))
+    );
+    assert_eq!(
+        compute_drag_edge_wrap(w, 500.0, w, h, 0.0),
+        Some((8.0, 500.0))
+    );
+    // Moving away from right edge does not bounce back.
+    assert_eq!(compute_drag_edge_wrap(w - 0.5, 500.0, w, h, -2.0), None);
+
+    // Target Y is clamped inside surface vertical bounds.
+    assert_eq!(
+        compute_drag_edge_wrap(0.0, -25.0, w, h, -1.0),
+        Some((w - 8.0, 0.0))
+    );
+    assert_eq!(
+        compute_drag_edge_wrap(w, h + 40.0, w, h, 1.0),
+        Some((8.0, h - 1.0))
+    );
+
+    // Tiny surfaces are disabled safely.
+    assert_eq!(compute_drag_edge_wrap(0.0, 10.0, 48.0, h, -1.0), None);
+    assert_eq!(compute_drag_edge_wrap(0.0, 0.0, w, 0.0, -1.0), None);
 }

@@ -180,6 +180,12 @@ fn transition_effects_render_expected_pixels_on_gpu() {
         TransitionEffect::Outer,
         TransitionEffect::Strips,
         TransitionEffect::Curtain,
+        TransitionEffect::Bubble,
+        TransitionEffect::Flip,
+        TransitionEffect::Tiles,
+        TransitionEffect::Slice,
+        TransitionEffect::Card,
+        TransitionEffect::Iris,
     ] {
         let mut layer = LayerPipeline::new(LayerRole::Wallpaper, true);
         layer.set_progress(0.0, 0);
@@ -272,6 +278,61 @@ fn transition_effects_render_expected_pixels_on_gpu() {
                     frosted[0] > 0.15 && frosted[2] > 0.70,
                     "expected frosted-glass trailing curtain, got {frosted:?}"
                 );
+            }
+            TransitionEffect::Bubble => {
+                // Near lower-left bubble origin (0.17, 0.82): inner circle already reveals crisp blue.
+                assert_near_rgb(target.read_pixel_top_down(&egl.gl, 0.17, 0.82), 0.0, 0.0, 1.0);
+                // Far upper-right corner (0.95, 0.05): still untouched old green.
+                assert_near_rgb(target.read_pixel_top_down(&egl.gl, 0.95, 0.05), 0.0, 1.0, 0.0);
+                // Between r1 and r0 (~(0.50, 0.50)): translucent frosted ring tints old image toward white.
+                let ring = target.read_pixel_top_down(&egl.gl, 0.50, 0.50);
+                assert!(
+                    ring[0] > 0.15 && ring[2] > 0.15 && ring[2] < 0.75,
+                    "expected frosted bubble ring at midpoint, got {ring:?}"
+                );
+            }
+            TransitionEffect::Flip => {
+                // Top-left tile has flipped past 90 deg and shows new blue face;
+                // bottom-right tile has barely started and still shows old green.
+                let tl = target.read_pixel_top_down(&egl.gl, 0.04, 0.05);
+                assert!(tl[2] > 0.55 && tl[0] < 0.35, "expected flipped blue top-left tile, got {tl:?}");
+                let br = target.read_pixel_top_down(&egl.gl, 0.96, 0.94);
+                assert!(br[1] > 0.80 && br[2] < 0.25, "expected old green bottom-right tile, got {br:?}");
+            }
+            TransitionEffect::Tiles => {
+                // Top-left tile has spun in new blue; bottom-right tile still shows old green.
+                let tl = target.read_pixel_top_down(&egl.gl, 0.04, 0.05);
+                assert!(tl[2] > 0.65 && tl[0] < 0.35, "expected spun-in blue top-left tile, got {tl:?}");
+                let br = target.read_pixel_top_down(&egl.gl, 0.96, 0.94);
+                assert!(br[1] > 0.80 && br[2] < 0.25, "expected old green bottom-right tile, got {br:?}");
+            }
+            TransitionEffect::Slice => {
+                // Center cut has opened to reveal new blue; trailing frosted strip sits just off-center;
+                // far left and far right still show rigidly shifted old red and old green halves.
+                let mid = target.read_pixel_top_down(&egl.gl, 0.50, 0.50);
+                assert!(mid[2] > 0.70 && mid[0] < 0.25, "expected opened blue center in slice, got {mid:?}");
+                let frost = target.read_pixel_top_down(&egl.gl, 0.55, 0.50);
+                assert!(frost[0] > 0.15 && frost[2] > 0.60, "expected frosted trailing half in slice, got {frost:?}");
+                assert_near_rgb(target.read_pixel_top_down(&egl.gl, 0.05, 0.50), 1.0, 0.0, 0.0);
+                let right_half = target.read_pixel_top_down(&egl.gl, 0.95, 0.50);
+                assert!(
+                    right_half[1] > 0.65 && right_half[2] < 0.05,
+                    "expected rigidly shifted right-half old green, got {right_half:?}"
+                );
+            }
+            TransitionEffect::Card => {
+                // Card has shrunk & lifted: top-left corner reveals new blue underneath,
+                // while interior of the lifted card still shows old red.
+                let corner = target.read_pixel_top_down(&egl.gl, 0.02, 0.02);
+                assert!(corner[2] > 0.55 && corner[0] < 0.25, "expected revealed blue corner in card, got {corner:?}");
+                let inside = target.read_pixel_top_down(&egl.gl, 0.35, 0.50);
+                assert!(inside[0] > 0.80 && inside[2] < 0.20, "expected lifted old red card interior, got {inside:?}");
+            }
+            TransitionEffect::Iris => {
+                // Center aperture hole reveals crisp new blue; far corner still covered by old red blade.
+                assert_near_rgb(target.read_pixel_top_down(&egl.gl, 0.50, 0.50), 0.0, 0.0, 1.0);
+                let blade = target.read_pixel_top_down(&egl.gl, 0.02, 0.02);
+                assert!(blade[0] > 0.65 && blade[2] < 0.35, "expected old red blade at corner in iris, got {blade:?}");
             }
             TransitionEffect::None => unreachable!(),
         }

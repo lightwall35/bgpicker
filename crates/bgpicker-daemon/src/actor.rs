@@ -277,6 +277,7 @@ impl DaemonActor {
             last_error: config_err,
             restored_once: false,
             startup_seed: None,
+            active_static_wallpaper: None,
             snapshot,
         };
 
@@ -329,6 +330,7 @@ struct ActorRunner {
     last_error: Option<String>,
     restored_once: bool,
     startup_seed: Option<StartupSeedKind>,
+    active_static_wallpaper: Option<PathBuf>,
     snapshot: Arc<RwLock<SharedStatusSnapshot>>,
 }
 
@@ -765,6 +767,7 @@ impl ActorRunner {
                         backdrop_parallax: Some(false),
                     },
                 )?;
+                self.active_static_wallpaper = Some(canonical.clone());
                 self.startup_seed = Some(StartupSeedKind::Full {
                     wallpaper: canonical,
                 });
@@ -996,6 +999,73 @@ impl ActorRunner {
                 path.display()
             )
         })?;
+
+        let target_mode = match target_engine {
+            EngineKind::Simple => WallpaperMode::Normal,
+            EngineKind::Full => requested_mode.unwrap_or(self.state.mode),
+            EngineKind::Video | EngineKind::Layered => {
+                return Err("internal error: non-static engine in apply_static".into())
+            }
+        };
+
+        let target_backdrop = match target_engine {
+            EngineKind::Simple => self.state.backdrop_parallax,
+            EngineKind::Full => self.resolve_backdrop_target(
+                backdrop,
+                requested_mode.is_some() || self.state.engine == EngineKind::Video,
+                target_mode == WallpaperMode::Parallax,
+            ),
+            EngineKind::Video | EngineKind::Layered => {
+                return Err("internal error: non-static engine in apply_static".into())
+            }
+        };
+
+        let fg_parallax =
+            target_engine == EngineKind::Full && target_mode == WallpaperMode::Parallax;
+        let bg_parallax = target_engine == EngineKind::Full && target_backdrop.is_on();
+
+        // Fast path: same static wallpaper already displayed -> skip transition & decode,
+        // only blending foreground/backdrop parallax modes if they changed.
+        if matches!(self.state.engine, EngineKind::Full | EngineKind::Simple)
+            && self.active_static_wallpaper.as_deref() == Some(canonical.as_path())
+        {
+            let prev_fg_parallax =
+                self.state.engine == EngineKind::Full && self.state.mode == WallpaperMode::Parallax;
+            let prev_bg_parallax =
+                self.state.engine == EngineKind::Full && self.state.backdrop_parallax.is_on();
+            let fg_changed = fg_parallax != prev_fg_parallax;
+            let bg_changed = bg_parallax != prev_bg_parallax;
+            if fg_changed || bg_changed {
+                let dur = self.config.parallax.mode_transition_ms;
+                self.apply_layer_modes(
+                    fg_parallax,
+                    bg_parallax,
+                    dur,
+                    dur,
+                    fg_changed,
+                    bg_changed,
+                )?;
+            }
+            if target_engine != self.state.engine {
+                atomic_write_text(&self.paths.engine_file(), target_engine.as_str())
+                    .map_err(|e| e.to_string())?;
+                self.state.engine = target_engine;
+            }
+            if target_engine == EngineKind::Full {
+                if target_mode != self.state.mode {
+                    atomic_write_text(&self.paths.mode_file(), target_mode.as_str())
+                        .map_err(|e| e.to_string())?;
+                    self.state.mode = target_mode;
+                }
+                if target_backdrop != self.state.backdrop_parallax {
+                    atomic_write_text(&self.paths.backdrop_parallax_file(), target_backdrop.as_str())
+                        .map_err(|e| e.to_string())?;
+                    self.state.backdrop_parallax = target_backdrop;
+                }
+            }
+            return Ok(());
+        }
+
         let frame = self
             .renderer
             .decode_image(&canonical, self.config.parallax.max_texture_size)?;
@@ -1011,22 +1081,6 @@ impl ActorRunner {
             frame: Some(frame.clone()),
         });
 
-        let target_mode = match target_engine {
-            EngineKind::Simple => WallpaperMode::Normal,
-            EngineKind::Full => requested_mode.unwrap_or(self.state.mode),
-            EngineKind::Video | EngineKind::Layered => return Err("internal error: non-static engine in apply_static".into()),
-        };
-
-        let target_backdrop = match target_engine {
-            EngineKind::Simple => self.state.backdrop_parallax,
-            EngineKind::Full => self.resolve_backdrop_target(
-                backdrop,
-                requested_mode.is_some() || self.state.engine == EngineKind::Video,
-                target_mode == WallpaperMode::Parallax,
-            ),
-            EngineKind::Video | EngineKind::Layered => return Err("internal error: non-static engine in apply_static".into()),
-        };
-
         let resolved = self.global_config.resolve_transition(
             self.config.transition.transition_type,
             instant || target_engine == EngineKind::Simple,
@@ -1036,15 +1090,13 @@ impl ActorRunner {
         // Halt any live video frame pushes BEFORE committing the static frame.
         self.video.stop();
 
-        let fg_parallax =
-            target_engine == EngineKind::Full && target_mode == WallpaperMode::Parallax;
-        let bg_parallax = target_engine == EngineKind::Full && target_backdrop.is_on();
         let modes = FrameModeTargets {
             wallpaper_parallax: Some(fg_parallax),
             backdrop_parallax: Some(bg_parallax),
         };
         self.renderer
             .apply_frame(frame, spec, LayerTargets::Both, modes)?;
+        self.active_static_wallpaper = Some(canonical.clone());
 
         atomic_write_text(&self.paths.engine_file(), target_engine.as_str())
             .map_err(|e| e.to_string())?;
@@ -1318,6 +1370,7 @@ impl ActorRunner {
         }
 
         self.video.activate_stream(ready.stream_id);
+        self.active_static_wallpaper = None;
 
         atomic_write_text(&self.paths.engine_file(), EngineKind::Video.as_str())
             .map_err(|e| e.to_string())?;
@@ -1439,6 +1492,7 @@ impl ActorRunner {
 
         self.renderer
             .apply_layered(scene.spec, preview, transition)?;
+        self.active_static_wallpaper = None;
         self.video.stop();
         atomic_write_text(
             &self.paths.layered_wallpaper_file(),

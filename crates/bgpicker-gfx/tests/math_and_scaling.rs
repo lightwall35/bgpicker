@@ -54,9 +54,21 @@ fn transition_spec_and_settings_bounds() {
     assert_eq!(TransitionEffect::from_name("none").shader_kind(), 5);
     assert_eq!(TransitionEffect::from_name("strips").shader_kind(), 6);
     assert_eq!(TransitionEffect::from_name("curtain").shader_kind(), 7);
+    assert_eq!(TransitionEffect::from_name("bubble").shader_kind(), 8);
+    assert_eq!(TransitionEffect::from_name("flip").shader_kind(), 9);
+    assert_eq!(TransitionEffect::from_name("tiles").shader_kind(), 10);
+    assert_eq!(TransitionEffect::from_name("slice").shader_kind(), 11);
+    assert_eq!(TransitionEffect::from_name("card").shader_kind(), 12);
+    assert_eq!(TransitionEffect::from_name("iris").shader_kind(), 13);
     assert_eq!(TransitionEffect::from_name("unknown").shader_kind(), 0);
     assert!(TransitionEffect::Strips.uses_linear_progress());
     assert!(TransitionEffect::Curtain.uses_linear_progress());
+    assert!(TransitionEffect::Bubble.uses_linear_progress());
+    assert!(TransitionEffect::Flip.uses_linear_progress());
+    assert!(TransitionEffect::Tiles.uses_linear_progress());
+    assert!(TransitionEffect::Slice.uses_linear_progress());
+    assert!(TransitionEffect::Card.uses_linear_progress());
+    assert!(TransitionEffect::Iris.uses_linear_progress());
     assert!(!TransitionEffect::Fade.uses_linear_progress());
 
     let clamped = TransitionSpec {

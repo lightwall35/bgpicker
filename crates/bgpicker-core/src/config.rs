@@ -40,13 +40,19 @@ pub enum TransitionType {
     Outer,
     Strips,
     Curtain,
+    Bubble,
+    Flip,
+    Tiles,
+    Slice,
+    Card,
+    Iris,
     Random,
     None,
 }
 
 impl TransitionType {
     /// All concrete animated effects eligible for `"random"` selection.
-    pub const CONCRETE_EFFECTS: [Self; 7] = [
+    pub const CONCRETE_EFFECTS: [Self; 13] = [
         Self::Fade,
         Self::Wipe,
         Self::Wave,
@@ -54,10 +60,16 @@ impl TransitionType {
         Self::Outer,
         Self::Strips,
         Self::Curtain,
+        Self::Bubble,
+        Self::Flip,
+        Self::Tiles,
+        Self::Slice,
+        Self::Card,
+        Self::Iris,
     ];
 
     /// All valid user-facing choices in UI order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 15] = [
         Self::Fade,
         Self::Wipe,
         Self::Wave,
@@ -65,6 +77,12 @@ impl TransitionType {
         Self::Outer,
         Self::Strips,
         Self::Curtain,
+        Self::Bubble,
+        Self::Flip,
+        Self::Tiles,
+        Self::Slice,
+        Self::Card,
+        Self::Iris,
         Self::Random,
         Self::None,
     ];
@@ -79,6 +97,12 @@ impl TransitionType {
             Self::Outer => "outer",
             Self::Strips => "strips",
             Self::Curtain => "curtain",
+            Self::Bubble => "bubble",
+            Self::Flip => "flip",
+            Self::Tiles => "tiles",
+            Self::Slice => "slice",
+            Self::Card => "card",
+            Self::Iris => "iris",
             Self::Random => "random",
             Self::None => "none",
         }
@@ -95,6 +119,12 @@ impl TransitionType {
             Self::None => 5,
             Self::Strips => 6,
             Self::Curtain => 7,
+            Self::Bubble => 8,
+            Self::Flip => 9,
+            Self::Tiles => 10,
+            Self::Slice => 11,
+            Self::Card => 12,
+            Self::Iris => 13,
         }
     }
 }
@@ -111,6 +141,12 @@ impl FromStr for TransitionType {
             "outer" => Ok(Self::Outer),
             "strips" => Ok(Self::Strips),
             "curtain" => Ok(Self::Curtain),
+            "bubble" => Ok(Self::Bubble),
+            "flip" => Ok(Self::Flip),
+            "tiles" => Ok(Self::Tiles),
+            "slice" => Ok(Self::Slice),
+            "card" => Ok(Self::Card),
+            "iris" => Ok(Self::Iris),
             "random" => Ok(Self::Random),
             "none" => Ok(Self::None),
             other => Err(ConfigError::InvalidTransitionType(other.to_string())),
@@ -131,43 +167,63 @@ pub struct TransitionChoice {
     pub label: &'static str,
 }
 
-/// Transition choice table matching `WallpaperTransitions.js`.
-pub const TRANSITION_CHOICES: [TransitionChoice; 9] = [
+/// Transition choice table displayed in the picker UI selector rail.
+pub const TRANSITION_CHOICES: [TransitionChoice; 14] = [
     TransitionChoice {
         value: TransitionType::Fade,
-        label: "淡化",
+        label: "轻褪",
     },
     TransitionChoice {
         value: TransitionType::Wipe,
-        label: "斜扫",
+        label: "斜拭",
     },
     TransitionChoice {
         value: TransitionType::Wave,
-        label: "波浪",
+        label: "涟漪",
     },
     TransitionChoice {
         value: TransitionType::Grow,
-        label: "圆形展开",
+        label: "绽放",
     },
     TransitionChoice {
         value: TransitionType::Outer,
-        label: "圆形收拢",
+        label: "聚拢",
     },
     TransitionChoice {
         value: TransitionType::Strips,
-        label: "交错斜扫",
+        label: "织幕",
     },
     TransitionChoice {
         value: TransitionType::Curtain,
-        label: "斜条拉帘",
+        label: "百叶",
+    },
+    TransitionChoice {
+        value: TransitionType::Bubble,
+        label: "浮泡",
+    },
+    TransitionChoice {
+        value: TransitionType::Flip,
+        label: "翻转",
+    },
+    TransitionChoice {
+        value: TransitionType::Tiles,
+        label: "旋格",
+    },
+    TransitionChoice {
+        value: TransitionType::Slice,
+        label: "裁切",
+    },
+    TransitionChoice {
+        value: TransitionType::Card,
+        label: "飞笺",
+    },
+    TransitionChoice {
+        value: TransitionType::Iris,
+        label: "镜瞳",
     },
     TransitionChoice {
         value: TransitionType::Random,
         label: "随机",
-    },
-    TransitionChoice {
-        value: TransitionType::None,
-        label: "直接",
     },
 ];
 

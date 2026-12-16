@@ -3788,3 +3788,166 @@ fn ctl_config_subcommands_parse_and_execute() {
 
     let _ = (execute, CtlGlobalOpts { socket: None, project_dir: None });
 }
+
+#[test]
+fn reapplying_same_static_wallpaper_skips_transition_animation() {
+    let tmp = TempDir::new("same-static-skip");
+    let paths = isolated_paths(tmp.path());
+    let proj = tmp.path().join("proj");
+    fs::create_dir_all(proj.join("wallpapers")).unwrap();
+    fs::create_dir_all(proj.join("videos")).unwrap();
+    let img_a = proj.join("wallpapers/a.png");
+    let img_b = proj.join("wallpapers/b.png");
+    let vid_a = proj.join("videos/a.mp4");
+    write_tiny_png(&img_a);
+    write_tiny_png(&img_b);
+    fs::write(&vid_a, b"fake video").unwrap();
+
+    let renderer = Arc::new(MockRenderer::new());
+    let video = Arc::new(MockVideo::new());
+    let mut daemon = DaemonInstance::start_with_backends(
+        DaemonOptions {
+            paths: paths.clone(),
+            project_dir: proj,
+            restore_on_start: true,
+            enable_niri: false,
+            enable_settings_watch: false,
+        },
+        renderer.clone(),
+        video,
+    )
+    .expect("start daemon");
+    let client = IpcClient::new(daemon.socket_path());
+    assert!(client
+        .call(&Request::SetTransition {
+            transition_type: TransitionType::Iris,
+        })
+        .unwrap()
+        .ok);
+    let _ = renderer.take_ops();
+
+    // 1. First apply of img_a commits a frame with the configured transition.
+    let resp = client
+        .call(&Request::ApplyStatic {
+            path: img_a.clone(),
+            mode: Some(WallpaperMode::Normal),
+            instant: false,
+            backdrop: BackdropOverride::Auto,
+        })
+        .unwrap();
+    assert!(resp.ok, "{resp:?}");
+    let ops = renderer.take_ops();
+    assert!(
+        ops.iter().any(|op| matches!(
+            op,
+            RecordedRenderOp::ApplyFrame {
+                effect: TransitionEffect::Iris,
+                ..
+            }
+        )),
+        "expected initial ApplyFrame with Iris: {ops:?}"
+    );
+
+    // 2. Re-applying the exact same img_a with unchanged mode is a visual no-op (no animation).
+    let resp = client
+        .call(&Request::ApplyStatic {
+            path: img_a.clone(),
+            mode: None,
+            instant: false,
+            backdrop: BackdropOverride::Keep,
+        })
+        .unwrap();
+    assert!(resp.ok, "{resp:?}");
+    let ops = renderer.take_ops();
+    assert!(
+        ops.is_empty(),
+        "re-applying identical static wallpaper should emit zero render ops, got: {ops:?}"
+    );
+
+    // 3. Re-applying img_a with a new mode blends parallax smoothly without replaying transition.
+    let resp = client
+        .call(&Request::ApplyStatic {
+            path: img_a.clone(),
+            mode: Some(WallpaperMode::Parallax),
+            instant: false,
+            backdrop: BackdropOverride::Auto,
+        })
+        .unwrap();
+    assert!(resp.ok, "{resp:?}");
+    let ops = renderer.take_ops();
+    assert!(
+        ops.iter()
+            .all(|op| !matches!(op, RecordedRenderOp::ApplyFrame { .. })),
+        "same static wallpaper with mode change must not emit ApplyFrame: {ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            op,
+            RecordedRenderOp::SetMode {
+                parallax: true,
+                targets: LayerTargets::Both,
+                ..
+            }
+        )),
+        "expected smooth SetMode blend for same static wallpaper: {ops:?}"
+    );
+    let state = PersistedState::load(&paths);
+    assert_eq!(state.mode, WallpaperMode::Parallax);
+    assert_eq!(state.backdrop_parallax, BackdropParallax::On);
+
+    // 4. Switching to a different static wallpaper img_b plays the transition.
+    let resp = client
+        .call(&Request::ApplyStatic {
+            path: img_b.clone(),
+            mode: None,
+            instant: false,
+            backdrop: BackdropOverride::Keep,
+        })
+        .unwrap();
+    assert!(resp.ok, "{resp:?}");
+    let ops = renderer.take_ops();
+    assert!(
+        ops.iter().any(|op| matches!(
+            op,
+            RecordedRenderOp::ApplyFrame {
+                effect: TransitionEffect::Iris,
+                ..
+            }
+        )),
+        "expected ApplyFrame with Iris when changing to img_b: {ops:?}"
+    );
+
+    // 5. Switching to video and back to img_b plays the transition again.
+    assert!(client
+        .call(&Request::ApplyVideo {
+            mode: Some(VideoModeAction::Normal),
+            path: Some(vid_a),
+            backdrop: BackdropOverride::Auto,
+        })
+        .unwrap()
+        .ok);
+    let _ = renderer.take_ops();
+
+    let resp = client
+        .call(&Request::ApplyStatic {
+            path: img_b,
+            mode: None,
+            instant: false,
+            backdrop: BackdropOverride::Keep,
+        })
+        .unwrap();
+    assert!(resp.ok, "{resp:?}");
+    let ops = renderer.take_ops();
+    assert!(
+        ops.iter().any(|op| matches!(
+            op,
+            RecordedRenderOp::ApplyFrame {
+                effect: TransitionEffect::Iris,
+                ..
+            }
+        )),
+        "expected ApplyFrame with Iris when returning from video to img_b: {ops:?}"
+    );
+
+    daemon.shutdown();
+}
