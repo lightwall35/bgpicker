@@ -8,3 +8,4 @@ mod layered;
 pub mod ipc;
 pub mod renderer;
 pub mod video;
+pub mod visualizer;

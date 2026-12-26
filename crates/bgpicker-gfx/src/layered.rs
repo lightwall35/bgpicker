@@ -13,6 +13,7 @@ use crate::error::{GfxError, Result};
 use crate::frame::{FrameInput, TextureSlot};
 use crate::math::TransitionSpec;
 use crate::shaders::{SCREEN_QUAD_VERT_BODY, ShaderPrograms, TransitionSource, link_program};
+use crate::visualizer::VisualizerPass;
 
 const FRAGMENT: &str = r#"
 in vec2 v_uv;
@@ -63,10 +64,28 @@ pub struct LayeredImage {
 pub const MAX_LAYERS: usize = 8;
 pub const MAX_TRAVEL: f32 = 0.15;
 
+/// Optional per-scene visualizer overrides under `"visualizer"` in `scene.json`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct SceneVisualizerOverride {
+    pub enabled: Option<bool>,
+    pub after_layer: Option<usize>,
+    pub travel: Option<f32>,
+    pub orientation: Option<String>,
+    pub max_height: Option<u32>,
+    pub opacity: Option<f32>,
+    pub bar_width: Option<f32>,
+    pub bar_gap: Option<f32>,
+    pub bar_radius: Option<f32>,
+    pub idle_bar_height: Option<f32>,
+    pub colors: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct LayeredSceneSpec {
     pub images: Vec<LayeredImage>,
     pub fit: LayeredFit,
+    pub visualizer: Option<SceneVisualizerOverride>,
 }
 
 impl LayeredSceneSpec {
@@ -121,6 +140,7 @@ impl LayeredSceneSpec {
         struct Settings {
             fit: LayeredFit,
             travel: Option<Vec<f32>>,
+            visualizer: Option<SceneVisualizerOverride>,
         }
         let settings = match fs::read(dir.join("scene.json")) {
             Ok(bytes) => serde_json::from_slice::<Settings>(&bytes)
@@ -141,6 +161,7 @@ impl LayeredSceneSpec {
                 .zip(offsets)
                 .map(|((_, path), travel)| LayeredImage { path, travel })
                 .collect(),
+            visualizer: settings.visualizer,
         };
         spec.validate()?;
         spec.validate_canvas()?;
@@ -374,6 +395,20 @@ impl LayeredScene {
         Ok(())
     }
 
+    pub(crate) fn interpolated_travel_after(&self, after_layer: usize) -> f32 {
+        let count = self.layers.len();
+        if count == 0 {
+            return 0.0;
+        }
+        let idx = after_layer.clamp(1, count);
+        let behind = self.layers[idx - 1].1;
+        if idx < count {
+            0.5 * (behind + self.layers[idx].1)
+        } else {
+            behind
+        }
+    }
+
     pub(crate) fn draw(
         &self,
         gl: &glow::Context,
@@ -381,16 +416,31 @@ impl LayeredScene {
         viewport: (u32, u32),
         progress: f32,
     ) {
+        self.draw_with_visualizer(gl, framebuffer, viewport, progress, 1.0, None);
+    }
+
+    pub(crate) fn draw_with_visualizer(
+        &self,
+        gl: &glow::Context,
+        framebuffer: Option<glow::Framebuffer>,
+        viewport: (u32, u32),
+        progress: f32,
+        scale: f32,
+        visualizer: Option<&VisualizerPass>,
+    ) {
         let (vw, vh) = (viewport.0 as f32, viewport.1 as f32);
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
-        let scale = match self.fit {
+        let scale_fit = match self.fit {
             LayeredFit::Cover => (vw / (w * (1.0 - 2.0 * self.max_travel))).max(vh / h),
             LayeredFit::Extend => (vw / w).min(vh / h),
         };
-        let (cw, ch) = (w * scale, h * scale);
+        let (cw, ch) = (w * scale_fit, h * scale_fit);
         let (x, y) = ((vw - cw) * 0.5, (vh - ch) * 0.5);
         let spread = 1.0 - 2.0 * progress.clamp(0.0, 1.0);
         let u = &self.uniforms;
+        let vis_after = visualizer
+            .filter(|v| v.is_enabled())
+            .map(|v| v.style().after_layer.clamp(1, self.layers.len().max(1)));
 
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, framebuffer);
@@ -419,6 +469,25 @@ impl LayeredScene {
                 gl.uniform_4_f32(u.rect.as_ref(), x + spread * travel * cw, y, cw, ch);
                 gl.bind_texture(glow::TEXTURE_2D, slot.primary_tex);
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
+
+                if vis_after == Some(index + 1)
+                    && let Some(vis) = visualizer
+                {
+                    let vis_travel = vis
+                        .style()
+                        .travel
+                        .unwrap_or_else(|| self.interpolated_travel_after(index + 1));
+                    gl.enable(glow::BLEND);
+                    vis.draw(gl, viewport, scale, spread * vis_travel * cw);
+                    if index + 1 < self.layers.len() {
+                        gl.use_program(Some(self.program));
+                        gl.bind_vertex_array(Some(self.vao));
+                        gl.active_texture(glow::TEXTURE0);
+                        gl.uniform_1_i32(u.layer.as_ref(), 0);
+                        gl.uniform_2_f32(u.viewport.as_ref(), vw, vh);
+                        gl.uniform_2_f32(u.edge_fade.as_ref(), edge_x, edge_y);
+                    }
+                }
             }
             gl.disable(glow::BLEND);
             gl.bind_texture(glow::TEXTURE_2D, None);
@@ -455,6 +524,7 @@ impl WallpaperTransitionTargets {
         (self.0[0].width, self.0[0].height)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw(
         &self,
@@ -466,9 +536,26 @@ impl WallpaperTransitionTargets {
         spec: TransitionSpec,
         progress: f32,
     ) {
+        self.draw_with_visualizer(gl, programs, framebuffer, scenes, parallax, 1.0, None, spec, progress);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_with_visualizer(
+        &self,
+        gl: &glow::Context,
+        programs: &ShaderPrograms,
+        framebuffer: Option<glow::Framebuffer>,
+        scenes: [&LayeredScene; 2],
+        parallax: f32,
+        scale: f32,
+        visualizer: Option<&VisualizerPass>,
+        spec: TransitionSpec,
+        progress: f32,
+    ) {
         let size = self.size();
-        for (scene, target) in scenes.into_iter().zip(&self.0) {
-            scene.draw(gl, Some(target.fbo), size, parallax);
+        for (idx, (scene, target)) in scenes.into_iter().zip(&self.0).enumerate() {
+            let vis = (idx == 1).then_some(visualizer).flatten();
+            scene.draw_with_visualizer(gl, Some(target.fbo), size, parallax, scale, vis);
         }
         self.compose(gl, programs, framebuffer, spec, progress);
     }
@@ -590,6 +677,7 @@ mod tests {
         let spec = LayeredSceneSpec {
             images,
             fit: LayeredFit::Extend,
+            visualizer: None,
         };
         let mut endpoints = Vec::new();
         for p in [0, 1] {
@@ -630,6 +718,7 @@ mod tests {
                     },
                 ],
                 fit: LayeredFit::Extend,
+                visualizer: None,
             }
         };
         let old_colors = [[255, 0, 0, 255], [0, 0, 255, 255]];
@@ -725,6 +814,7 @@ mod tests {
                 },
             ],
             fit: LayeredFit::Extend,
+            visualizer: None,
         };
 
         let egl = EglContext::new_headless().unwrap();
@@ -781,5 +871,103 @@ mod tests {
         // Red patch shifts right->left as progress goes 0.0 -> 1.0 (`spread = 1 - 2*p`).
         assert!(left.get_pixel(160, 64).0[0] > left.get_pixel(96, 64).0[0] + 40);
         assert!(right.get_pixel(96, 64).0[0] > right.get_pixel(160, 64).0[0] + 40);
+    }
+
+    #[test]
+    fn visualizer_sandwiches_between_layers_and_floats_up() {
+        use crate::visualizer::{VisualizerOrientation, VisualizerPass, VisualizerStyle};
+
+        let dir =
+            std::env::temp_dir().join(format!("bgpicker-layered-vis-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let size = (128, 64);
+        let back_path = dir.join("01-back.png");
+        let front_path = dir.join("02-front.png");
+        // Solid dark blue background
+        RgbaImage::from_fn(size.0, size.1, |_, _| Rgba([0, 0, 120, 255]))
+            .save(&back_path)
+            .unwrap();
+        // Opaque red block covering the center of the canvas (x in 32..96)
+        RgbaImage::from_fn(size.0, size.1, |x, _| {
+            if (32..96).contains(&x) {
+                Rgba([220, 20, 20, 255])
+            } else {
+                Rgba([0, 0, 0, 0])
+            }
+        })
+        .save(&front_path)
+        .unwrap();
+
+        let spec = LayeredSceneSpec {
+            images: vec![
+                LayeredImage { path: back_path, travel: 0.0 },
+                LayeredImage { path: front_path, travel: 0.0 },
+            ],
+            fit: LayeredFit::Extend,
+            visualizer: None,
+        };
+
+        let egl = EglContext::new_headless().unwrap();
+        let gl = &egl.gl;
+        let scene = LayeredScene::load(gl, egl.is_gles, &spec).unwrap();
+        let target = RenderTarget::new(gl, size.0, size.1).unwrap();
+        let mut vis = VisualizerPass::new(gl, egl.is_gles).unwrap();
+
+        let mut style = VisualizerStyle {
+            enabled: true,
+            after_layer: 1,
+            orientation: VisualizerOrientation::Center,
+            max_height: 1.0,
+            padding_x: 0.0,
+            padding_y: 0.0,
+            bar_width: 16.0,
+            bar_gap: 0.0,
+            bar_radius: 0.0,
+            idle_bar_height: 0.0,
+            opacity: 1.0,
+            ..VisualizerStyle::default()
+        };
+        style.set_palette(&[[0.0, 1.0, 0.0, 1.0]]);
+        vis.upload_bars(gl, &[u16::MAX; 8]);
+
+        let sample_px = |x: i32, y_from_top: i32| -> [u8; 4] {
+            let mut px = [0u8; 4];
+            unsafe {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.fbo));
+                gl.read_pixels(
+                    x,
+                    size.1 as i32 - 1 - y_from_top,
+                    1,
+                    1,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(&mut px)),
+                );
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            }
+            px
+        };
+
+        // Depth 1: sandwiched behind red foreground -> left edge is green, center is red!
+        style.after_layer = 1;
+        vis.set_style(style.clone());
+        scene.draw_with_visualizer(gl, Some(target.fbo), size, 0.5, 1.0, Some(&vis));
+        let behind_edge = sample_px(8, 32);
+        let behind_center = sample_px(64, 32);
+
+        // Depth 2: floated on top of red foreground -> both left edge and center are green!
+        style.after_layer = 2;
+        vis.set_style(style);
+        scene.draw_with_visualizer(gl, Some(target.fbo), size, 0.5, 1.0, Some(&vis));
+        let front_center = sample_px(64, 32);
+
+        vis.destroy(gl);
+        target.destroy(gl);
+        scene.destroy(gl);
+        fs::remove_dir_all(dir).unwrap();
+
+        assert!(behind_edge[1] > 200 && behind_edge[0] < 30, "expected green at open edge, got {behind_edge:?}");
+        assert!(behind_center[0] > 180 && behind_center[1] < 40, "expected red foreground occluding visualizer, got {behind_center:?}");
+        assert!(front_center[1] > 200 && front_center[0] < 30, "expected green visualizer floating above foreground, got {front_center:?}");
     }
 }

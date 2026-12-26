@@ -21,7 +21,7 @@ use bgpicker_core::paths::{
 };
 use bgpicker_core::protocol::{
     BackdropAction, BackdropOverride, ClearCacheReport, DaemonStatus, EngineAction, ModeAction,
-    OutputStatus, Request, Response, ResponseData, VideoModeAction,
+    OutputStatus, Request, Response, ResponseData, VideoModeAction, VisualizerAction,
 };
 use bgpicker_core::{
     effective_transition_type, load_persisted_with_startup, read_splash_header,
@@ -29,12 +29,16 @@ use bgpicker_core::{
     write_splash_bin_from_packed, BlurSettings, GlobalConfig, ResolvedMediaDirs,
 };
 pub use bgpicker_core::list_videos_sorted;
-use bgpicker_gfx::layered::{render_composite_rgba, LayeredSceneSpec};
-use bgpicker_gfx::{FrameInput, FrameModeTargets, LayerTargets, PixelFormat, TransitionSpec};
+use bgpicker_gfx::layered::{render_composite_rgba, LayeredSceneSpec, SceneVisualizerOverride};
+use bgpicker_gfx::{
+    FrameInput, FrameModeTargets, LayerTargets, PixelFormat, TransitionSpec, VisualizerOrientation,
+    VisualizerStyle,
+};
 
 use crate::layered::{self, Scene};
 use crate::renderer::{to_gfx_kawase, to_gfx_parallax, to_gfx_transition, RendererBackend};
 use crate::video::VideoBackend;
+use crate::visualizer::{CavaStreamConfig, VisualizerFeeder};
 
 /// Snapshot shared lock-free/read-mostly with IPC status handlers so `status`
 /// never blocks behind slow media decoding.
@@ -49,6 +53,10 @@ pub struct SharedStatusSnapshot {
     pub backdrop_parallax: bool,
     pub startup_placeholder: bool,
     pub placeholder_cache: bool,
+    pub visualizer_enabled: bool,
+    pub visualizer_palette: Option<String>,
+    pub visualizer_layer: Option<usize>,
+    pub visualizer_layer_count: Option<usize>,
     pub config: BgPickerConfig,
     pub global_config: GlobalConfig,
     pub busy: bool,
@@ -197,6 +205,10 @@ impl DaemonActorHandle {
             backdrop_parallax: snap.backdrop_parallax,
             startup_placeholder: snap.startup_placeholder,
             placeholder_cache: snap.placeholder_cache,
+            visualizer_enabled: snap.visualizer_enabled,
+            visualizer_palette: snap.visualizer_palette,
+            visualizer_layer: snap.visualizer_layer,
+            visualizer_layer_count: snap.visualizer_layer_count,
             transition: snap.config.transition,
             parallax: snap.config.parallax,
             busy: snap.busy,
@@ -231,6 +243,17 @@ impl DaemonActor {
         let effective_t = sync_runtime_transition_with_config(&paths, &global_config);
         let config = global_config.to_bgpicker_config(effective_t);
         let persisted = load_persisted_with_startup(&paths, &global_config.startup);
+        let visualizer_enabled = read_visualizer_enabled_state(&paths)
+            .unwrap_or(global_config.visualizer.enabled);
+        let visualizer_scene_palette = read_visualizer_scene_palette_state(&paths).unwrap_or(true);
+        let init_palette_label = Some(
+            if visualizer_scene_palette {
+                "scene"
+            } else {
+                "original"
+            }
+            .to_string(),
+        );
         video.update_settings(global_config.video.clone());
 
         let init_snapshot = SharedStatusSnapshot {
@@ -243,6 +266,10 @@ impl DaemonActor {
             backdrop_parallax: persisted.backdrop_parallax.is_on(),
             startup_placeholder: persisted.startup_placeholder,
             placeholder_cache: persisted.placeholder_cache,
+            visualizer_enabled,
+            visualizer_palette: init_palette_label,
+            visualizer_layer: None,
+            visualizer_layer_count: None,
             config,
             global_config: global_config.clone(),
             busy: false,
@@ -263,11 +290,18 @@ impl DaemonActor {
             renderer: Arc::clone(&renderer),
         };
 
+        let visualizer = VisualizerFeeder::new(Arc::clone(&renderer));
         let mut runner = ActorRunner {
             paths,
             project_dir,
             renderer,
             video,
+            visualizer,
+            visualizer_enabled,
+            visualizer_scene_palette,
+            visualizer_layer_override: None,
+            active_layered_layer_count: None,
+            active_layered_visualizer: None,
             state: persisted,
             global_config,
             config,
@@ -321,6 +355,12 @@ struct ActorRunner {
     project_dir: PathBuf,
     renderer: Arc<dyn RendererBackend>,
     video: Arc<dyn VideoBackend>,
+    visualizer: VisualizerFeeder,
+    visualizer_enabled: bool,
+    visualizer_scene_palette: bool,
+    visualizer_layer_override: Option<usize>,
+    active_layered_layer_count: Option<usize>,
+    active_layered_visualizer: Option<SceneVisualizerOverride>,
     state: PersistedState,
     global_config: GlobalConfig,
     config: BgPickerConfig,
@@ -385,6 +425,10 @@ impl ActorRunner {
                 backdrop_parallax: self.state.backdrop_parallax.is_on(),
                 startup_placeholder: self.state.startup_placeholder,
                 placeholder_cache: self.state.placeholder_cache,
+                visualizer_enabled: self.visualizer_enabled,
+                visualizer_palette: Some(self.visualizer_palette_label().to_string()),
+                visualizer_layer: self.effective_visualizer_layer(),
+                visualizer_layer_count: self.active_layered_layer_count,
                 config: self.config,
                 global_config: self.global_config.clone(),
                 busy,
@@ -399,7 +443,10 @@ impl ActorRunner {
     fn run(&mut self, rx: Receiver<ActorMsg>) {
         while let Ok(msg) = rx.recv() {
             match msg {
-                ActorMsg::Shutdown => break,
+                ActorMsg::Shutdown => {
+                    self.visualizer.stop();
+                    break;
+                }
                 ActorMsg::SettingsChanged => {
                     match self.reload_settings_inner() {
                         Ok(()) => self.last_error = None,
@@ -546,6 +593,10 @@ impl ActorRunner {
                     Err(e) => Response::err(e),
                 }
             }
+            Request::Visualizer { action } => match self.cmd_visualizer(action) {
+                Ok(msg) => Response::ok(ResponseData::Message(msg)),
+                Err(e) => Response::err(e),
+            },
             Request::SetMode { mode, backdrop } => match self.cmd_set_mode(mode, backdrop) {
                 Ok(()) => Response::ok(ResponseData::Message(self.state.mode.as_str().into())),
                 Err(e) => Response::err(e),
@@ -624,8 +675,12 @@ impl ActorRunner {
         self.renderer
             .update_settings(to_gfx_parallax(next_cfg.parallax), to_gfx_kawase(&next.blur))?;
         self.video.update_settings(next.video.clone());
+        if !self.paths.visualizer_state_file().exists() {
+            self.visualizer_enabled = next.visualizer.enabled;
+        }
         self.global_config = next;
         self.config = next_cfg;
+        self.sync_visualizer();
         Ok(())
     }
 
@@ -1118,6 +1173,9 @@ impl ActorRunner {
         self.state.engine = target_engine;
         self.state.current_wallpaper = Some(canonical.clone());
         self.restored_once = true;
+        self.active_layered_layer_count = None;
+        self.active_layered_visualizer = None;
+        self.sync_visualizer();
 
         spawn_compat_blur_update(&self.paths, &canonical, &self.global_config.blur);
         if self.state.placeholder_cache {
@@ -1402,6 +1460,9 @@ impl ActorRunner {
         self.state.video_wallpaper = Some(canonical.clone());
         self.state.video_mode = target_mode;
         self.restored_once = true;
+        self.active_layered_layer_count = None;
+        self.active_layered_visualizer = None;
+        self.sync_visualizer();
         if self.state.placeholder_cache {
             spawn_placeholder_cache_update(&self.paths, &canonical, true, splash_target);
         }
@@ -1489,6 +1550,18 @@ impl ActorRunner {
                 || self.state.layered_wallpaper.as_deref() != Some(scene.path.as_path())
                 || !splash_matches_size(&splash_bin, splash_dst.0, splash_dst.1));
         let cache_spec = needs_splash.then(|| scene.spec.clone());
+        let same_scene = self.state.engine == EngineKind::Layered
+            && self.state.layered_wallpaper.as_deref() == Some(scene.path.as_path());
+        let scene_layers = scene.spec.images.len();
+        let scene_vis = scene.spec.visualizer.clone();
+
+        if !same_scene {
+            self.visualizer_layer_override = None;
+        }
+        self.active_layered_layer_count = Some(scene_layers);
+        self.active_layered_visualizer = scene_vis;
+        self.state.engine = EngineKind::Layered;
+        self.sync_visualizer();
 
         self.renderer
             .apply_layered(scene.spec, preview, transition)?;
@@ -1502,7 +1575,6 @@ impl ActorRunner {
         atomic_write_text(&self.paths.engine_file(), EngineKind::Layered.as_str())
             .map_err(|e| e.to_string())?;
         self.state.layered_wallpaper = Some(scene.path);
-        self.state.engine = EngineKind::Layered;
         if mark_restored {
             self.restored_once = true;
         }
@@ -1523,6 +1595,179 @@ impl ActorRunner {
             }
         }
         Ok(())
+    }
+
+    fn visualizer_palette_label(&self) -> &'static str {
+        if self.visualizer_scene_palette {
+            "scene"
+        } else {
+            "original"
+        }
+    }
+
+    fn effective_visualizer_layer(&self) -> Option<usize> {
+        let count = self.active_layered_layer_count?;
+        let raw = self
+            .visualizer_layer_override
+            .or_else(|| {
+                self.active_layered_visualizer
+                    .as_ref()
+                    .and_then(|v| v.after_layer)
+            })
+            .or(self.global_config.visualizer.after_layer)
+            .unwrap_or(1);
+        Some(raw.clamp(1, count.max(1)))
+    }
+
+    fn sync_visualizer(&mut self) {
+        if self.state.engine == EngineKind::Simple || !self.visualizer_enabled {
+            self.visualizer.stop();
+            let _ = self.renderer.set_visualizer_style(VisualizerStyle {
+                enabled: false,
+                ..VisualizerStyle::default()
+            });
+            return;
+        }
+
+        let cfg = &self.global_config.visualizer;
+        let scene_vis = (self.state.engine == EngineKind::Layered)
+            .then_some(self.active_layered_visualizer.as_ref())
+            .flatten();
+        let after_layer = self.effective_visualizer_layer().unwrap_or(1);
+
+        let orientation_str = scene_vis
+            .and_then(|v| v.orientation.as_deref())
+            .unwrap_or(&cfg.orientation);
+        let max_height_pct = scene_vis
+            .and_then(|v| v.max_height)
+            .unwrap_or(cfg.max_height)
+            .clamp(10, 100);
+        let scene_colors = if self.visualizer_scene_palette {
+            scene_vis.and_then(|v| v.colors.as_deref())
+        } else {
+            None
+        };
+        let palette = cfg.resolve_palette(scene_colors, &self.paths.home_dir);
+
+        let mut style = VisualizerStyle {
+            enabled: true,
+            after_layer,
+            travel: scene_vis.and_then(|v| v.travel),
+            orientation: VisualizerOrientation::from_name(orientation_str),
+            max_height: max_height_pct as f32 / 100.0,
+            padding_x: cfg.padding_x,
+            padding_y: cfg.padding_y,
+            bar_width: scene_vis
+                .and_then(|v| v.bar_width)
+                .unwrap_or(cfg.bar_width)
+                .clamp(1.0, 64.0),
+            bar_gap: scene_vis
+                .and_then(|v| v.bar_gap)
+                .unwrap_or(cfg.bar_gap)
+                .clamp(0.0, 64.0),
+            bar_radius: scene_vis
+                .and_then(|v| v.bar_radius)
+                .unwrap_or(cfg.bar_radius)
+                .clamp(0.0, 64.0),
+            idle_bar_height: scene_vis
+                .and_then(|v| v.idle_bar_height)
+                .unwrap_or(cfg.idle_bar_height)
+                .clamp(0.0, 40.0),
+            opacity: scene_vis
+                .and_then(|v| v.opacity)
+                .unwrap_or(cfg.opacity)
+                .clamp(0.0, 1.0),
+            ..VisualizerStyle::default()
+        };
+        style.set_palette(&palette);
+        let _ = self.renderer.set_visualizer_style(style);
+
+        let max_logical_w = self
+            .renderer
+            .snapshots()
+            .into_iter()
+            .map(|o| o.wallpaper.logical_size.0)
+            .max()
+            .unwrap_or(1600);
+        let stream_cfg = CavaStreamConfig::from_settings(cfg, max_logical_w);
+        self.visualizer.ensure_running(stream_cfg);
+    }
+
+    fn cmd_visualizer(&mut self, action: VisualizerAction) -> Result<String, String> {
+        match action {
+            VisualizerAction::On => {
+                self.visualizer_enabled = true;
+                atomic_write_text(&self.paths.visualizer_state_file(), "on")
+                    .map_err(|e| e.to_string())?;
+            }
+            VisualizerAction::Off => {
+                self.visualizer_enabled = false;
+                atomic_write_text(&self.paths.visualizer_state_file(), "off")
+                    .map_err(|e| e.to_string())?;
+            }
+            VisualizerAction::Toggle => {
+                self.visualizer_enabled = !self.visualizer_enabled;
+                atomic_write_text(
+                    &self.paths.visualizer_state_file(),
+                    if self.visualizer_enabled { "on" } else { "off" },
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            VisualizerAction::Up => {
+                let count = self.active_layered_layer_count.ok_or_else(|| {
+                    "BgPicker: visualizer layer depth requires layered wallpaper mode".to_string()
+                })?;
+                let cur = self.effective_visualizer_layer().unwrap_or(1);
+                let next = (cur + 1).min(count.max(1));
+                self.visualizer_layer_override = Some(next);
+            }
+            VisualizerAction::Down => {
+                let _count = self.active_layered_layer_count.ok_or_else(|| {
+                    "BgPicker: visualizer layer depth requires layered wallpaper mode".to_string()
+                })?;
+                let cur = self.effective_visualizer_layer().unwrap_or(1);
+                let next = cur.saturating_sub(1).max(1);
+                self.visualizer_layer_override = Some(next);
+            }
+            VisualizerAction::Layer(n) => {
+                let count = self.active_layered_layer_count.ok_or_else(|| {
+                    "BgPicker: visualizer layer depth requires layered wallpaper mode".to_string()
+                })?;
+                self.visualizer_layer_override = Some(n.clamp(1, count.max(1)));
+            }
+            VisualizerAction::Reset => {
+                self.visualizer_layer_override = None;
+            }
+            VisualizerAction::PaletteToggle => {
+                self.visualizer_scene_palette = !self.visualizer_scene_palette;
+                atomic_write_text(
+                    &self.paths.visualizer_palette_file(),
+                    self.visualizer_palette_label(),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            VisualizerAction::PaletteScene => {
+                self.visualizer_scene_palette = true;
+                atomic_write_text(&self.paths.visualizer_palette_file(), "scene")
+                    .map_err(|e| e.to_string())?;
+            }
+            VisualizerAction::PaletteOriginal => {
+                self.visualizer_scene_palette = false;
+                atomic_write_text(&self.paths.visualizer_palette_file(), "original")
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        self.sync_visualizer();
+        let state_str = if self.visualizer_enabled { "on" } else { "off" };
+        let pal_str = self.visualizer_palette_label();
+        if let (Some(layer), Some(count)) = (
+            self.effective_visualizer_layer(),
+            self.active_layered_layer_count,
+        ) {
+            Ok(format!("{state_str} (layer {layer}/{count}, palette: {pal_str})"))
+        } else {
+            Ok(format!("{state_str} (palette: {pal_str})"))
+        }
     }
 
     fn cmd_set_engine(&mut self, action: EngineAction) -> Result<(), String> {
@@ -1895,6 +2140,24 @@ fn update_compat_blur(
     }
     let _ = atomic_write_text(legacy_file, &blurred_str);
     Ok(())
+}
+
+fn read_visualizer_enabled_state(paths: &BgPickerPaths) -> Option<bool> {
+    let raw = fs::read_to_string(paths.visualizer_state_file()).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "1" | "true" => Some(true),
+        "off" | "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn read_visualizer_scene_palette_state(paths: &BgPickerPaths) -> Option<bool> {
+    let raw = fs::read_to_string(paths.visualizer_palette_file()).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "scene" | "custom" | "dedicated" => Some(true),
+        "original" | "default" | "cava" => Some(false),
+        _ => None,
+    }
 }
 
 fn sha256_hex(input: &str) -> String {

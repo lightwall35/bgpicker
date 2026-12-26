@@ -24,10 +24,11 @@ pub use config::{
     TransitionChoice, TransitionSettings, TransitionType, TRANSITION_CHOICES,
 };
 pub use global_config::{
-    check_toml_warnings, effective_transition_type, init_config_file,
-    load_persisted_with_startup, set_runtime_transition, sync_runtime_transition_with_config,
-    BlurSettings, ConfigSource, GlobalConfig, HooksSettings, PathsSettings, PickerSettings,
-    ResolvedMediaDirs, StartupSettings, VideoHwAccelPref, VideoSettings,
+    check_toml_warnings, default_visualizer_palette, effective_transition_type, init_config_file,
+    load_cava_palette, load_persisted_with_startup, parse_hex_rgba, set_runtime_transition,
+    sync_runtime_transition_with_config, BlurSettings, ConfigSource, GlobalConfig, HooksSettings,
+    PathsSettings, PickerSettings, ResolvedMediaDirs, StartupSettings, VideoHwAccelPref,
+    VideoSettings, VisualizerSettings,
 };
 pub use math::{clamp, file_url, geometry, mode_geometry, Geometry, ModeGeometry};
 pub use niri::{
@@ -42,7 +43,7 @@ pub use protocol::{
     read_picker_command, send_picker_command, write_picker_command, BackdropAction,
     ClearCacheReport, DaemonStatus, EngineAction, IpcClient, ModeAction, OutputStatus,
     PickerCommand, PickerIpcClient, ProtocolError, Request, Response, ResponseData,
-    VideoModeAction,
+    VideoModeAction, VisualizerAction,
 };
 pub use splash::{
     compute_scaled_size_120, cover_fill_to_xrgb8888, is_placeholder_pid_alive,

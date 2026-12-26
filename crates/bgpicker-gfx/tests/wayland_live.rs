@@ -341,6 +341,7 @@ fn layered_backdrop_syncs_parallax_with_overview_and_crossfades() {
             LayeredImage { path: p2, travel: 0.05 },
         ],
         fit: LayeredFit::Cover,
+        visualizer: None,
     };
     let backdrop = make_solid_frame("test://layered-preview", [25, 60, 140, 255]);
 

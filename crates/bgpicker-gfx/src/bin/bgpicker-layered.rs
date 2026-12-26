@@ -167,7 +167,11 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>, St
         .map(|(path, travel)| LayeredImage { path, travel })
         .collect();
     Ok(Some(Options {
-        spec: LayeredSceneSpec { images, fit: fits },
+        spec: LayeredSceneSpec {
+            images,
+            fit: fits,
+            visualizer: None,
+        },
         output,
         columns,
         duration,

@@ -59,6 +59,22 @@ pub enum BackdropAction {
     Toggle,
 }
 
+/// Requested audio visualizer action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", content = "value", rename_all = "lowercase")]
+pub enum VisualizerAction {
+    On,
+    Off,
+    Toggle,
+    Up,
+    Down,
+    Layer(usize),
+    Reset,
+    PaletteToggle,
+    PaletteScene,
+    PaletteOriginal,
+}
+
 /// Fine-grained override for how a foreground command affects overview backdrop parallax.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -133,6 +149,9 @@ pub enum Request {
         path: PathBuf,
         #[serde(default)]
         only_if_active: bool,
+    },
+    Visualizer {
+        action: VisualizerAction,
     },
     LayeredCatalog,
     SetMode {
@@ -221,6 +240,14 @@ pub struct DaemonStatus {
     pub startup_placeholder: bool,
     #[serde(default = "default_true")]
     pub placeholder_cache: bool,
+    #[serde(default)]
+    pub visualizer_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visualizer_palette: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visualizer_layer: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visualizer_layer_count: Option<usize>,
     pub transition: TransitionSettings,
     pub parallax: ParallaxSettings,
     pub busy: bool,

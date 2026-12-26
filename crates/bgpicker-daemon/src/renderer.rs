@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ use bgpicker_gfx::layered::LayeredSceneSpec;
 use bgpicker_gfx::{
     FrameInput, FrameModeTargets, KawaseSettings, LayerTargets, OutputSnapshot,
     ParallaxSettings as GfxParallaxSettings, RenderCommand, RendererHandle, StartupSplashSpec,
-    TransitionEffect, TransitionSpec, WaylandRenderer,
+    TransitionEffect, TransitionSpec, VisualizerStyle, WaylandRenderer,
 };
 
 /// Converts core `BlurSettings` to `bgpicker-gfx` `KawaseSettings`.
@@ -81,6 +81,12 @@ pub trait RendererBackend: Send + Sync {
         modes: FrameModeTargets,
     ) -> Result<(), String>;
     fn push_video_frame(&self, frame: FrameInput, sync_backdrop: bool) -> Result<(), String>;
+    fn set_visualizer_style(&self, _style: VisualizerStyle) -> Result<(), String> {
+        Ok(())
+    }
+    fn push_visualizer_frame(&self, _bars: Arc<[u16]>) -> Result<(), String> {
+        Ok(())
+    }
     fn set_progress(
         &self,
         output: Option<String>,
@@ -199,6 +205,18 @@ impl RendererBackend for GfxRendererBackend {
                 frame,
                 sync_backdrop,
             })
+            .map_err(|e| e.to_string())
+    }
+
+    fn set_visualizer_style(&self, style: VisualizerStyle) -> Result<(), String> {
+        self.handle
+            .send(RenderCommand::SetVisualizerStyle(style))
+            .map_err(|e| e.to_string())
+    }
+
+    fn push_visualizer_frame(&self, bars: Arc<[u16]>) -> Result<(), String> {
+        self.handle
+            .send(RenderCommand::PushVisualizerFrame(bars))
             .map_err(|e| e.to_string())
     }
 

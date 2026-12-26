@@ -257,6 +257,269 @@ pub struct StartupSettings {
     pub backdrop_parallax: Option<bool>,
 }
 
+/// Layered wallpaper audio visualizer settings under `[visualizer]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VisualizerSettings {
+    pub enabled: bool,
+    pub after_layer: Option<usize>,
+    pub bars: u32,
+    pub framerate: u32,
+    pub channels: String,
+    pub noise_reduction: u32,
+    pub autosens: bool,
+    pub sensitivity: u32,
+    pub lower_cutoff_freq: u32,
+    pub higher_cutoff_freq: u32,
+    pub orientation: String,
+    pub max_height: u32,
+    pub padding_x: f32,
+    pub padding_y: f32,
+    pub bar_width: f32,
+    pub bar_gap: f32,
+    pub bar_radius: f32,
+    pub idle_bar_height: f32,
+    pub opacity: f32,
+    pub use_cava_colors: bool,
+    pub cava_config: Option<PathBuf>,
+    pub colors: Vec<String>,
+}
+
+impl Default for VisualizerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            after_layer: None,
+            bars: 0,
+            framerate: 90,
+            channels: "mono".to_string(),
+            noise_reduction: 80,
+            autosens: true,
+            sensitivity: 100,
+            lower_cutoff_freq: 50,
+            higher_cutoff_freq: 10000,
+            orientation: "center".to_string(),
+            max_height: 80,
+            padding_x: 8.0,
+            padding_y: 24.0,
+            bar_width: 3.0,
+            bar_gap: 5.0,
+            bar_radius: 1.5,
+            idle_bar_height: 2.0,
+            opacity: 0.95,
+            use_cava_colors: true,
+            cava_config: None,
+            colors: Vec::new(),
+        }
+    }
+}
+
+impl VisualizerSettings {
+    pub fn normalized(mut self) -> Self {
+        self.after_layer = self.after_layer.map(|n| n.clamp(1, 8));
+        self.bars = if self.bars == 0 {
+            0
+        } else {
+            self.bars.clamp(4, 512)
+        };
+        self.framerate = self.framerate.clamp(10, 240);
+        self.channels = match self.channels.trim().to_ascii_lowercase().as_str() {
+            "stereo" => "stereo".to_string(),
+            _ => "mono".to_string(),
+        };
+        self.noise_reduction = self.noise_reduction.clamp(0, 100);
+        self.sensitivity = self.sensitivity.clamp(10, 500);
+        self.lower_cutoff_freq = self.lower_cutoff_freq.clamp(20, 2000);
+        self.higher_cutoff_freq = self
+            .higher_cutoff_freq
+            .clamp(self.lower_cutoff_freq + 500, 22000);
+        self.orientation = match self.orientation.trim().to_ascii_lowercase().as_str() {
+            "bottom" => "bottom".to_string(),
+            "top" => "top".to_string(),
+            _ => "center".to_string(),
+        };
+        self.max_height = self.max_height.clamp(10, 100);
+        self.padding_x = clamp_f32(self.padding_x, 8.0, 0.0, 200.0);
+        self.padding_y = clamp_f32(self.padding_y, 24.0, 0.0, 200.0);
+        self.bar_width = clamp_f32(self.bar_width, 3.0, 1.0, 64.0);
+        self.bar_gap = clamp_f32(self.bar_gap, 5.0, 0.0, 64.0);
+        self.bar_radius = clamp_f32(self.bar_radius, 1.5, 0.0, 64.0);
+        self.idle_bar_height = clamp_f32(self.idle_bar_height, 2.0, 0.0, 40.0);
+        self.opacity = clamp_f32(self.opacity, 0.95, 0.0, 1.0);
+        self.colors.retain(|s| parse_hex_rgba(s).is_some());
+        if self.colors.len() > 8 {
+            self.colors.truncate(8);
+        }
+        self
+    }
+
+    /// Resolves the effective gradient palette (up to 8 RGBA stops) using:
+    /// 1. `scene_colors` (if non-empty and valid)
+    /// 2. `self.colors` (if non-empty)
+    /// 3. `cava_config` / `~/.config/cava/config` (if `use_cava_colors`)
+    /// 4. Built-in 8-stop forest green gradient.
+    pub fn resolve_palette(
+        &self,
+        scene_colors: Option<&[String]>,
+        home_dir: &Path,
+    ) -> Vec<[f32; 4]> {
+        if let Some(list) = scene_colors {
+            let parsed: Vec<[f32; 4]> = list
+                .iter()
+                .filter_map(|s| parse_hex_rgba(s))
+                .take(8)
+                .collect();
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+        if !self.colors.is_empty() {
+            let parsed: Vec<[f32; 4]> = self
+                .colors
+                .iter()
+                .filter_map(|s| parse_hex_rgba(s))
+                .take(8)
+                .collect();
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+        if self.use_cava_colors {
+            let p = match self.cava_config {
+                Some(ref custom) => expand_user_path(custom, home_dir),
+                None => home_dir.join(".config/cava/config"),
+            };
+            if let Some(pal) = load_cava_palette(&p) {
+                return pal;
+            }
+        }
+        default_visualizer_palette()
+    }
+}
+
+/// Parses `#RGB`, `#RRGGBB`, or `#RRGGBBAA` hex color strings into normalized `[r, g, b, a]`.
+pub fn parse_hex_rgba(raw: &str) -> Option<[f32; 4]> {
+    let s = raw.trim().trim_start_matches('#');
+    let hex_digit = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let bytes = s.as_bytes();
+    match bytes.len() {
+        3 => {
+            let r = hex_digit(bytes[0])? * 17;
+            let g = hex_digit(bytes[1])? * 17;
+            let b = hex_digit(bytes[2])? * 17;
+            Some([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0])
+        }
+        6 | 8 => {
+            let pair = |i: usize| -> Option<u8> {
+                Some(hex_digit(bytes[i])? * 16 + hex_digit(bytes[i + 1])?)
+            };
+            let r = pair(0)?;
+            let g = pair(2)?;
+            let b = pair(4)?;
+            let a = if bytes.len() == 8 { pair(6)? } else { 255 };
+            Some([
+                r as f32 / 255.0,
+                g as f32 / 255.0,
+                b as f32 / 255.0,
+                a as f32 / 255.0,
+            ])
+        }
+        _ => None,
+    }
+}
+
+/// Loads `gradient_color_1..8` (or `foreground`) from a `cava` config file.
+pub fn load_cava_palette(path: &Path) -> Option<Vec<[f32; 4]>> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut has_sections = false;
+    let mut in_color = true;
+    let mut use_grad: Option<bool> = None;
+    let mut fg: Option<[f32; 4]> = None;
+    let mut grad: [Option<[f32; 4]>; 8] = [None; 8];
+
+    for raw_line in text.lines() {
+        let s = raw_line.trim();
+        if s.is_empty() || s.starts_with('#') || s.starts_with(';') {
+            continue;
+        }
+        if s.starts_with('[') {
+            if let Some(end) = s.find(']') {
+                has_sections = true;
+                in_color = s[1..end].trim().eq_ignore_ascii_case("color");
+            }
+            continue;
+        }
+        if has_sections && !in_color {
+            continue;
+        }
+        let Some((k, v)) = s.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let mut val = v.trim();
+        if let Some(stripped) = val
+            .strip_prefix('\'')
+            .and_then(|x| x.strip_suffix('\''))
+            .or_else(|| val.strip_prefix('"').and_then(|x| x.strip_suffix('"')))
+        {
+            val = stripped;
+        } else if let Some(idx) = val.find([';', '#']) {
+            if idx > 0 && val.as_bytes()[idx - 1].is_ascii_whitespace() {
+                val = val[..idx].trim();
+            }
+        }
+        val = val
+            .trim()
+            .trim_matches('\'')
+            .trim_matches('"')
+            .trim();
+
+        if key == "gradient" {
+            use_grad = Some(matches!(
+                val.to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            ));
+        } else if key == "foreground" {
+            if let Some(c) = parse_hex_rgba(val) {
+                fg = Some(c);
+            }
+        } else if let Some(rest) = key.strip_prefix("gradient_color_") {
+            if let Ok(n) = rest.parse::<usize>() {
+                if (1..=8).contains(&n) {
+                    if let Some(c) = parse_hex_rgba(val) {
+                        grad[n - 1] = Some(c);
+                    }
+                }
+            }
+        }
+    }
+
+    if use_grad != Some(false) {
+        let stops: Vec<[f32; 4]> = grad.into_iter().flatten().collect();
+        if !stops.is_empty() {
+            return Some(stops);
+        }
+    }
+    fg.map(|c| vec![c])
+}
+
+/// Built-in 8-stop forest green to warm pale lime palette.
+pub fn default_visualizer_palette() -> Vec<[f32; 4]> {
+    [
+        "#2F8F1B", "#63A635", "#6AAE23", "#7CB828", "#7EAD55", "#C1F682", "#D9E77A", "#E6EDBB",
+    ]
+    .into_iter()
+    .filter_map(parse_hex_rgba)
+    .collect()
+}
+
 /// External shell hook commands under `[hooks]`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -307,6 +570,7 @@ struct RawGlobalToml {
     transition: RawTransitionToml,
     picker: PickerSettings,
     video: VideoSettings,
+    visualizer: VisualizerSettings,
     startup: StartupSettings,
     hooks: HooksSettings,
 }
@@ -323,6 +587,7 @@ pub struct GlobalConfig {
     pub random_pool: Vec<TransitionType>,
     pub picker: PickerSettings,
     pub video: VideoSettings,
+    pub visualizer: VisualizerSettings,
     pub startup: StartupSettings,
     pub hooks: HooksSettings,
 }
@@ -339,6 +604,7 @@ impl Default for GlobalConfig {
             random_pool: TransitionType::CONCRETE_EFFECTS.to_vec(),
             picker: PickerSettings::default(),
             video: VideoSettings::default(),
+            visualizer: VisualizerSettings::default(),
             startup: StartupSettings::default(),
             hooks: HooksSettings::default(),
         }
@@ -416,6 +682,7 @@ impl GlobalConfig {
             random_pool,
             picker: raw.picker.normalized(),
             video: raw.video.normalized(),
+            visualizer: raw.visualizer.normalized(),
             startup: raw.startup,
             hooks: raw.hooks.normalized(),
         })
@@ -441,6 +708,7 @@ impl GlobalConfig {
             random_pool: TransitionType::CONCRETE_EFFECTS.to_vec(),
             picker: PickerSettings::default(),
             video: VideoSettings::default(),
+            visualizer: VisualizerSettings::default(),
             startup: StartupSettings::default(),
             hooks: HooksSettings::default(),
         }
@@ -732,6 +1000,33 @@ pub fn check_toml_warnings(text: &str) -> Result<Vec<String>, ConfigError> {
             ],
         ),
         ("video", &["hw_accel", "buffer_pool_size", "sw_threads"]),
+        (
+            "visualizer",
+            &[
+                "enabled",
+                "after_layer",
+                "bars",
+                "framerate",
+                "channels",
+                "noise_reduction",
+                "autosens",
+                "sensitivity",
+                "lower_cutoff_freq",
+                "higher_cutoff_freq",
+                "orientation",
+                "max_height",
+                "padding_x",
+                "padding_y",
+                "bar_width",
+                "bar_gap",
+                "bar_radius",
+                "idle_bar_height",
+                "opacity",
+                "use_cava_colors",
+                "cava_config",
+                "colors",
+            ],
+        ),
         (
             "startup",
             &["placeholder", "placeholder_cache", "backdrop_parallax"],

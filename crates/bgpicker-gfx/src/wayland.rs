@@ -14,6 +14,7 @@ use bgpicker_core::splash::trace_startup;
 use calloop::channel::{self, Sender};
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, LoopSignal};
+use glow::HasContext;
 use khronos_egl as egl;
 use log::{debug, warn};
 use smithay_client_toolkit::compositor::{
@@ -50,6 +51,7 @@ use crate::layered::{LayeredScene, LayeredSceneSpec, WallpaperTransitionTargets}
 use crate::math::{KawaseSettings, ParallaxSettings, TransitionEffect, TransitionSpec, ease_transition_bezier};
 use crate::shaders::ShaderPrograms;
 use crate::splash::{ActiveSplash, StartupSplashSpec};
+use crate::visualizer::{VisualizerPass, VisualizerStyle};
 
 const ACTIVE_TIMER_INTERVAL: Duration = Duration::from_millis(4);
 const IDLE_TIMER_INTERVAL: Duration = Duration::from_millis(50);
@@ -115,6 +117,10 @@ pub enum RenderCommand {
         frame: FrameInput,
         sync_backdrop: bool,
     },
+    /// Updates the layered audio visualizer style (palette, depth, geometry, enabled flag).
+    SetVisualizerStyle(VisualizerStyle),
+    /// Feeds one 16-bit audio bar frame to the layered audio visualizer (foreground only).
+    PushVisualizerFrame(Arc<[u16]>),
     SetProgress {
         output: Option<String>,
         progress: f32,
@@ -583,6 +589,9 @@ struct WaylandApp {
 
     outputs: Vec<OutputSurfaceSet>,
     programs: ShaderPrograms,
+    visualizer: Option<VisualizerPass>,
+    visualizer_style: VisualizerStyle,
+    visualizer_bars: Option<Arc<[u16]>>,
     layered: Option<LayeredWallpaper>,
     standalone_layered: bool,
     egl: EglContext,
@@ -1128,6 +1137,68 @@ impl WaylandApp {
                     }
                 }
             }
+            RenderCommand::SetVisualizerStyle(style) => {
+                self.visualizer_style = style;
+                if !self.visualizer_style.enabled {
+                    self.visualizer_bars = None;
+                    if let Some(vis) = self.visualizer.take() {
+                        vis.destroy(&self.egl.gl);
+                    }
+                    for out in &mut self.outputs {
+                        if out.wallpaper.has_media() {
+                            out.wallpaper.pipeline.mark_dirty();
+                        }
+                    }
+                } else {
+                    if self.visualizer.is_none() {
+                        match VisualizerPass::new(&self.egl.gl, self.egl.is_gles) {
+                            Ok(mut vis) => {
+                                vis.set_style(self.visualizer_style.clone());
+                                if let Some(ref bars) = self.visualizer_bars {
+                                    vis.upload_bars(&self.egl.gl, bars);
+                                }
+                                self.visualizer = Some(vis);
+                            }
+                            Err(err) => {
+                                warn!("bgpicker-gfx visualizer init failed: {err}");
+                            }
+                        }
+                    } else if let Some(ref mut vis) = self.visualizer {
+                        vis.set_style(self.visualizer_style.clone());
+                    }
+                    for out in &mut self.outputs {
+                        if out.wallpaper.has_media() {
+                            out.wallpaper.pipeline.mark_dirty();
+                        }
+                    }
+                }
+            }
+            RenderCommand::PushVisualizerFrame(bars) => {
+                if !self.visualizer_style.enabled {
+                    return;
+                }
+                if self.visualizer.is_none() {
+                    match VisualizerPass::new(&self.egl.gl, self.egl.is_gles) {
+                        Ok(mut vis) => {
+                            vis.set_style(self.visualizer_style.clone());
+                            self.visualizer = Some(vis);
+                        }
+                        Err(err) => {
+                            warn!("bgpicker-gfx visualizer init failed: {err}");
+                            return;
+                        }
+                    }
+                }
+                if let Some(ref mut vis) = self.visualizer {
+                    vis.upload_bars(&self.egl.gl, &bars);
+                    self.visualizer_bars = Some(bars);
+                    for out in &mut self.outputs {
+                        if out.wallpaper.has_media() {
+                            out.wallpaper.pipeline.mark_dirty();
+                        }
+                    }
+                }
+            }
             RenderCommand::SetProgress {
                 output,
                 progress,
@@ -1337,6 +1408,7 @@ impl WaylandApp {
                 qh,
                 &mut out.wallpaper,
                 self.layered.as_ref(),
+                self.visualizer.as_ref(),
                 dt_s,
                 zoom,
                 kawase,
@@ -1358,6 +1430,7 @@ impl WaylandApp {
                     qh,
                     b,
                     self.layered.as_ref().filter(|_| b.layered),
+                    None,
                     dt_s,
                     zoom,
                     kawase,
@@ -1393,6 +1466,7 @@ fn render_slot(
     qh: &QueueHandle<WaylandApp>,
     slot: &mut LayerSurfaceSlot,
     layered: Option<&LayeredWallpaper>,
+    visualizer: Option<&VisualizerPass>,
     dt_s: f32,
     zoom: f32,
     kawase: KawaseSettings,
@@ -1416,7 +1490,17 @@ fn render_slot(
 
     let w = slot.pixel_width;
     let h = slot.pixel_height;
-    if let Err(err) = draw_slot(&egl.gl, programs, None, slot, layered, zoom, kawase, now) {
+    if let Err(err) = draw_slot(
+        &egl.gl,
+        programs,
+        None,
+        slot,
+        layered,
+        visualizer,
+        zoom,
+        kawase,
+        now,
+    ) {
         warn!("bgpicker-gfx render error: {err}");
         return;
     }
@@ -1458,6 +1542,7 @@ fn capture_wallpaper(
         Some(targets.framebuffer(0)),
         slot,
         layered,
+        None,
         zoom,
         kawase,
         now,
@@ -1475,6 +1560,7 @@ fn draw_slot(
     framebuffer: Option<glow::Framebuffer>,
     slot: &mut LayerSurfaceSlot,
     layered: Option<&LayeredWallpaper>,
+    visualizer: Option<&VisualizerPass>,
     zoom: f32,
     kawase: KawaseSettings,
     now: Instant,
@@ -1487,7 +1573,17 @@ fn draw_slot(
     let target = captured
         .map(|transition| transition.targets.framebuffer(1))
         .or(framebuffer);
-    draw_slot_media(gl, programs, target, slot, layered, zoom, kawase, now)?;
+    draw_slot_media(
+        gl,
+        programs,
+        target,
+        slot,
+        layered,
+        visualizer,
+        zoom,
+        kawase,
+        now,
+    )?;
     if let Some(transition) = &slot.captured_transition
         && transition.targets.size() == size
     {
@@ -1508,9 +1604,11 @@ fn draw_layered_composite(
     programs: &ShaderPrograms,
     target: Option<glow::Framebuffer>,
     size: (u32, u32),
+    scale: f32,
     transition_targets: &mut Option<WallpaperTransitionTargets>,
     transition_targets_failed: &mut bool,
     layered: &LayeredWallpaper,
+    visualizer: Option<&VisualizerPass>,
     parallax: f32,
     now: Instant,
 ) {
@@ -1533,19 +1631,23 @@ fn draw_layered_composite(
             }
         }
         if let Some(targets) = transition_targets.as_ref() {
-            targets.draw(
+            targets.draw_with_visualizer(
                 gl,
                 programs,
                 target,
                 [&transition.from, &layered.scene],
                 parallax,
+                scale,
+                visualizer,
                 transition.timing.spec,
                 transition.timing.progress(now),
             );
             return;
         }
     }
-    layered.scene.draw(gl, target, size, parallax);
+    layered
+        .scene
+        .draw_with_visualizer(gl, target, size, parallax, scale, visualizer);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1555,11 +1657,13 @@ fn draw_slot_media(
     target: Option<glow::Framebuffer>,
     slot: &mut LayerSurfaceSlot,
     layered: Option<&LayeredWallpaper>,
+    visualizer: Option<&VisualizerPass>,
     zoom: f32,
     kawase: KawaseSettings,
     now: Instant,
 ) -> Result<()> {
     let size = (slot.pixel_width, slot.pixel_height);
+    let scale = (slot.scale_120 as f32 / 120.0).max(1.0);
     if let Some(layered) = layered {
         if slot.pipeline.role == LayerRole::Backdrop {
             let parallax =
@@ -1573,9 +1677,11 @@ fn draw_slot_media(
                     programs,
                     s0,
                     (w, h),
+                    scale,
                     targets,
                     targets_failed,
                     layered,
+                    None,
                     parallax,
                     now,
                 );
@@ -1587,9 +1693,11 @@ fn draw_slot_media(
                 programs,
                 target,
                 size,
+                scale,
                 &mut slot.transition_targets,
                 &mut slot.transition_targets_failed,
                 layered,
+                visualizer,
                 parallax,
                 now,
             );
@@ -1598,7 +1706,25 @@ fn draw_slot_media(
         Ok(())
     } else {
         slot.pipeline
-            .render(gl, programs, target, size.0, size.1, zoom, kawase)
+            .render(gl, programs, target, size.0, size.1, zoom, kawase)?;
+        if slot.pipeline.role == LayerRole::Wallpaper
+            && let Some(vis) = visualizer
+            && vis.is_enabled()
+        {
+            unsafe {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, target);
+                gl.viewport(0, 0, size.0 as i32, size.1 as i32);
+                gl.disable(glow::DEPTH_TEST);
+                gl.enable(glow::BLEND);
+                gl.blend_equation(glow::FUNC_ADD);
+                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            }
+            vis.draw(gl, size, scale, 0.0);
+            unsafe {
+                gl.disable(glow::BLEND);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1613,6 +1739,9 @@ impl Drop for WaylandApp {
         }
         if let Some(layered) = self.layered.take() {
             layered.destroy(&self.egl.gl);
+        }
+        if let Some(vis) = self.visualizer.take() {
+            vis.destroy(&self.egl.gl);
         }
         self.programs.destroy(&self.egl.gl);
     }
@@ -1953,6 +2082,9 @@ impl WaylandRenderer {
             fractional_scale_mgr,
             outputs: Vec::new(),
             programs,
+            visualizer: None,
+            visualizer_style: VisualizerStyle::default(),
+            visualizer_bars: None,
             layered,
             standalone_layered,
             egl,

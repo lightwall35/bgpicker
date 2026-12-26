@@ -18,6 +18,7 @@ pub mod layered;
 pub mod math;
 pub mod shaders;
 pub mod splash;
+pub mod visualizer;
 pub mod wayland;
 
 pub use blur::DualKawaseBlur;
@@ -32,6 +33,9 @@ pub use math::{
 };
 pub use shaders::ShaderPrograms;
 pub use splash::StartupSplashSpec;
+pub use visualizer::{
+    MAX_VISUALIZER_BARS, MAX_VISUALIZER_COLORS, VisualizerOrientation, VisualizerStyle,
+};
 pub use wayland::{
     FrameModeTargets, LayerTargets, OutputSnapshot, RenderCommand, RendererHandle, SurfaceSnapshot,
     WaylandRenderer, compute_scaled_size,

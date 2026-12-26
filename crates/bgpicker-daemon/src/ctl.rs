@@ -22,7 +22,7 @@ use bgpicker_core::paths::{atomic_write_text, BgPickerPaths, EngineKind, Persist
 use bgpicker_core::protocol::{
     BackdropAction, BackdropOverride, ClearCacheReport, DaemonStatus, EngineAction, IpcClient,
     ModeAction, PickerCommand, PickerIpcClient, ProtocolError, Request, ResponseData,
-    VideoModeAction,
+    VideoModeAction, VisualizerAction,
 };
 use bgpicker_core::splash::write_startup_trace;
 use bgpicker_gfx::{FrameInput, PixelFormat};
@@ -90,6 +90,9 @@ pub enum CtlCommand {
         backdrop: BackdropOverride,
     },
     ApplyLayered(PathBuf),
+    Visualizer {
+        action: Option<VisualizerAction>,
+    },
     LayeredCatalog,
     Restore,
     Mode {
@@ -226,6 +229,70 @@ where
         "apply-layered" => match rest {
             [path] => CtlCommand::ApplyLayered(PathBuf::from(path)),
             _ => return Err("usage: bgpickerctl apply-layered <scene-directory>".into()),
+        },
+        "visualizer" | "cava" => match rest {
+            [] => CtlCommand::Visualizer { action: None },
+            [arg] => match arg.as_str() {
+                "status" => CtlCommand::Visualizer { action: None },
+                "on" => CtlCommand::Visualizer {
+                    action: Some(VisualizerAction::On),
+                },
+                "off" => CtlCommand::Visualizer {
+                    action: Some(VisualizerAction::Off),
+                },
+                "toggle" => CtlCommand::Visualizer {
+                    action: Some(VisualizerAction::Toggle),
+                },
+                "up" | "raise" | "float" => CtlCommand::Visualizer {
+                    action: Some(VisualizerAction::Up),
+                },
+                "down" | "lower" | "sink" => CtlCommand::Visualizer {
+                    action: Some(VisualizerAction::Down),
+                },
+                "reset" => CtlCommand::Visualizer {
+                    action: Some(VisualizerAction::Reset),
+                },
+                "palette" | "color" | "colors" => CtlCommand::Visualizer {
+                    action: Some(VisualizerAction::PaletteToggle),
+                },
+                other => {
+                    return Err(format!(
+                        "invalid visualizer action '{other}' (expected status|on|off|toggle|up|down|layer <N>|palette [toggle|scene|original]|reset)"
+                    ))
+                }
+            },
+            [cmd, arg] if cmd == "layer" => {
+                let n = arg.parse::<usize>().map_err(|_| {
+                    format!("invalid visualizer layer '{arg}' (expected positive integer)")
+                })?;
+                if n == 0 {
+                    return Err("visualizer layer must be >= 1".into());
+                }
+                CtlCommand::Visualizer {
+                    action: Some(VisualizerAction::Layer(n)),
+                }
+            }
+            [cmd, arg] if matches!(cmd.as_str(), "palette" | "color" | "colors") => {
+                let action = match arg.as_str() {
+                    "toggle" => VisualizerAction::PaletteToggle,
+                    "scene" | "dedicated" | "custom" => VisualizerAction::PaletteScene,
+                    "original" | "default" | "cava" => VisualizerAction::PaletteOriginal,
+                    other => {
+                        return Err(format!(
+                            "invalid visualizer palette '{other}' (expected toggle|scene|original)"
+                        ))
+                    }
+                };
+                CtlCommand::Visualizer {
+                    action: Some(action),
+                }
+            }
+            _ => {
+                return Err(
+                    "usage: bgpickerctl visualizer [status|on|off|toggle|up|down|layer <N>|palette [toggle|scene|original]|reset]"
+                        .into(),
+                )
+            }
         },
         "layered-catalog" => {
             ensure_no_extra(sub, rest)?;
@@ -731,6 +798,7 @@ Commands:
   start | startup | stop
   status [--json] [--no-start]
   apply-layered <scene-directory>
+  visualizer [status|on|off|toggle|up|down|layer <N>|palette [toggle|scene|original]|reset]
   layered-catalog
   apply-static <path> [--mode normal|parallax] [--keep-backdrop | --backdrop <on|off|keep>]
   restore
@@ -905,6 +973,31 @@ pub fn execute(global: CtlGlobalOpts, cmd: CtlCommand) -> Result<Option<String>,
             }
             retire_simple_layers_best_effort(current == EngineKind::Simple, &paths, &project_dir);
             Ok(None)
+        }
+        CtlCommand::Visualizer { action } => {
+            ensure_daemon_live(&client, &paths, &project_dir, false)?;
+            match action {
+                None => {
+                    let st = fetch_status(&client)?;
+                    let state = if st.visualizer_enabled { "on" } else { "off" };
+                    let pal = st.visualizer_palette.as_deref().unwrap_or("scene");
+                    if let (Some(layer), Some(count)) =
+                        (st.visualizer_layer, st.visualizer_layer_count)
+                    {
+                        Ok(Some(format!("{state} (layer {layer}/{count}, palette: {pal})")))
+                    } else {
+                        Ok(Some(format!("{state} (palette: {pal})")))
+                    }
+                }
+                Some(action) => {
+                    let resp = call_checked(&client, &Request::Visualizer { action })?;
+                    if let Some(ResponseData::Message(msg)) = resp.data {
+                        Ok(Some(msg))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
         }
         CtlCommand::LayeredCatalog => {
             ensure_daemon_live(&client, &paths, &project_dir, false)?;
@@ -1322,12 +1415,24 @@ fn format_human_status(st: &DaemonStatus) -> String {
         .unwrap_or_else(|| "-".into());
     let focused_output = st.focused_output.as_deref().unwrap_or("-");
     let layered = st.current_layered.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "-".into());
+    let pal = st.visualizer_palette.as_deref().unwrap_or("scene");
+    let vis_status = match (st.visualizer_layer, st.visualizer_layer_count) {
+        (Some(layer), Some(count)) => format!(
+            "{} (layer {layer}/{count}, palette: {pal})",
+            if st.visualizer_enabled { "on" } else { "off" }
+        ),
+        _ => format!(
+            "{} (palette: {pal})",
+            if st.visualizer_enabled { "on" } else { "off" }
+        ),
+    };
     format!(
-        "engine: {}\nmode: {}\nwallpaper: {}\nlayered: {}\nvideo_mode: {}\nvideo: {}\nbackdrop_parallax: {}\nstartup_placeholder: {}\nplaceholder_cache: {}\ntransition: {}\nniri_connected: {}\noverview_open: {}\nfocused_output: {}\nbusy: {}\noutputs: {}",
+        "engine: {}\nmode: {}\nwallpaper: {}\nlayered: {}\nvisualizer: {}\nvideo_mode: {}\nvideo: {}\nbackdrop_parallax: {}\nstartup_placeholder: {}\nplaceholder_cache: {}\ntransition: {}\nniri_connected: {}\noverview_open: {}\nfocused_output: {}\nbusy: {}\noutputs: {}",
         st.engine.as_str(),
         st.mode.as_str(),
         wp,
         layered,
+        vis_status,
         st.video_mode.as_str(),
         vid,
         if st.backdrop_parallax { "on" } else { "off" },

@@ -298,6 +298,14 @@ impl BgPickerPaths {
         self.state_dir.join("layered-wallpaper")
     }
 
+    pub fn visualizer_state_file(&self) -> PathBuf {
+        self.state_dir.join("visualizer")
+    }
+
+    pub fn visualizer_palette_file(&self) -> PathBuf {
+        self.state_dir.join("visualizer-palette")
+    }
+
     pub fn backdrop_parallax_file(&self) -> PathBuf {
         self.state_dir.join("backdrop_parallax")
     }

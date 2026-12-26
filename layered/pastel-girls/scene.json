@@ -1,0 +1,15 @@
+{
+  "visualizer": {
+    "after_layer": 1,
+    "colors": [
+      "#4E56B2",
+      "#7B61C4",
+      "#B8559E",
+      "#DC6FA3",
+      "#EE94A8",
+      "#F7B7B5",
+      "#FCE0C8",
+      "#FFF7EA"
+    ]
+  }
+}
