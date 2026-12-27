@@ -164,7 +164,15 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>, St
     let images = paths
         .into_iter()
         .zip(offsets)
-        .map(|(path, travel)| LayeredImage { path, travel })
+        .map(|(path, travel)| {
+            let is_video = LayeredImage::is_video_path(&path);
+            LayeredImage {
+                path,
+                travel,
+                alpha: bgpicker_gfx::layered::LayerAlphaMode::None,
+                is_video,
+            }
+        })
         .collect();
     Ok(Some(Options {
         spec: LayeredSceneSpec {

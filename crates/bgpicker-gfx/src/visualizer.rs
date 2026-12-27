@@ -391,11 +391,24 @@ impl VisualizerPass {
         scale: f32,
         x_shift: f32,
     ) {
-        if !self.style.enabled || self.bar_count == 0 || self.style.opacity <= 0.001 {
+        self.draw_with_style(gl, viewport, scale, x_shift, &self.style);
+    }
+
+    /// Draws the live audio spectrum bars using an explicit style snapshot (e.g. for an
+    /// outgoing scene during a wallpaper transition while the incoming scene uses the new style).
+    pub(crate) fn draw_with_style(
+        &self,
+        gl: &glow::Context,
+        viewport: (u32, u32),
+        scale: f32,
+        x_shift: f32,
+        style: &VisualizerStyle,
+    ) {
+        if !style.enabled || self.bar_count == 0 || style.opacity <= 0.001 {
             return;
         }
         let mut flat_colors = [0.0_f32; MAX_VISUALIZER_COLORS * 4];
-        for (i, c) in self.style.colors.iter().enumerate() {
+        for (i, c) in style.colors.iter().enumerate() {
             flat_colors[i * 4..i * 4 + 4].copy_from_slice(c);
         }
 
@@ -414,27 +427,27 @@ impl VisualizerPass {
             gl.uniform_1_f32(self.u_scale.as_ref(), scale.max(1.0));
             gl.uniform_1_f32(self.u_x_shift.as_ref(), x_shift);
             gl.uniform_1_i32(self.u_bar_count.as_ref(), self.bar_count as i32);
-            gl.uniform_1_i32(self.u_orientation.as_ref(), self.style.orientation as i32);
+            gl.uniform_1_i32(self.u_orientation.as_ref(), style.orientation as i32);
             gl.uniform_1_f32(
                 self.u_max_height.as_ref(),
-                self.style.max_height.clamp(0.1, 1.0),
+                style.max_height.clamp(0.1, 1.0),
             );
             gl.uniform_2_f32(
                 self.u_padding.as_ref(),
-                self.style.padding_x,
-                self.style.padding_y,
+                style.padding_x,
+                style.padding_y,
             );
             gl.uniform_4_f32(
                 self.u_bar_geom.as_ref(),
-                self.style.bar_width,
-                self.style.bar_gap,
-                self.style.bar_radius,
-                self.style.idle_bar_height,
+                style.bar_width,
+                style.bar_gap,
+                style.bar_radius,
+                style.idle_bar_height,
             );
-            gl.uniform_1_f32(self.u_opacity.as_ref(), self.style.opacity.clamp(0.0, 1.0));
+            gl.uniform_1_f32(self.u_opacity.as_ref(), style.opacity.clamp(0.0, 1.0));
             gl.uniform_1_i32(
                 self.u_color_count.as_ref(),
-                self.style.color_count.clamp(1, MAX_VISUALIZER_COLORS) as i32,
+                style.color_count.clamp(1, MAX_VISUALIZER_COLORS) as i32,
             );
             gl.uniform_4_f32_slice(self.u_colors.as_ref(), &flat_colors);
 

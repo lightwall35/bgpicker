@@ -24,5 +24,6 @@ pub use frame::{
 };
 pub use triple_buffer::{triple_buffer, TripleConsumer, TripleProducer};
 pub use worker::{
-    DecoderConfig, FrameConsumer, PlaybackState, PlayerStatusSnapshot, VideoPlayer,
+    DecoderConfig, FrameConsumer, PlaybackState, PlayerStatusSnapshot, SharedPlaybackClock,
+    VideoPlayer,
 };

@@ -69,9 +69,16 @@ pub fn to_gfx_transition(t: ResolvedTransition) -> TransitionSpec {
 pub trait RendererBackend: Send + Sync {
     fn decode_image(&self, path: &Path, max_texture_size: u32) -> Result<FrameInput, String>;
     fn apply_layered(
-        &self, _spec: LayeredSceneSpec, _backdrop: FrameInput, _transition: TransitionSpec,
+        &self,
+        _spec: LayeredSceneSpec,
+        _initial_video_frames: Vec<(usize, FrameInput)>,
+        _backdrop: FrameInput,
+        _transition: TransitionSpec,
     ) -> Result<(), String> {
         Err("renderer does not support layered wallpaper".into())
+    }
+    fn push_layered_video_frames(&self, _frames: Vec<(usize, FrameInput)>) -> Result<(), String> {
+        Ok(())
     }
     fn apply_frame(
         &self,
@@ -173,13 +180,29 @@ impl RendererBackend for GfxRendererBackend {
     }
 
     fn apply_layered(
-        &self, spec: LayeredSceneSpec, backdrop: FrameInput, transition: TransitionSpec,
+        &self,
+        spec: LayeredSceneSpec,
+        initial_video_frames: Vec<(usize, FrameInput)>,
+        backdrop: FrameInput,
+        transition: TransitionSpec,
     ) -> Result<(), String> {
         let (reply, result) = mpsc::sync_channel(1);
         self.handle
-            .send(RenderCommand::ApplyLayered { spec, backdrop, transition, reply })
+            .send(RenderCommand::ApplyLayered {
+                spec,
+                initial_video_frames,
+                backdrop,
+                transition,
+                reply,
+            })
             .map_err(|e| e.to_string())?;
         result.recv().map_err(|_| "layered renderer stopped".to_owned())?
+    }
+
+    fn push_layered_video_frames(&self, frames: Vec<(usize, FrameInput)>) -> Result<(), String> {
+        self.handle
+            .send(RenderCommand::PushLayeredVideoFrames { frames })
+            .map_err(|e| e.to_string())
     }
 
     fn apply_frame(

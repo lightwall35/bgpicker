@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -8,7 +9,7 @@ use bgpicker_core::{VideoHwAccelPref, VideoSettings};
 use bgpicker_gfx::FrameInput;
 use bgpicker_video::{
     CpuPixelFormat, DecodedFrame, DecoderConfig, FrameConsumer, FrameData, HwAccelPreference,
-    PlaybackState, VideoPlayer,
+    PlaybackState, SharedPlaybackClock, VideoPlayer,
 };
 
 use crate::renderer::RendererBackend;
@@ -130,6 +131,7 @@ impl RealVideoBackend {
             backdrop_seed_frames: 4,
             pace_frames: true,
             buffer_pool_size: cfg_video.buffer_pool_size.clamp(3, 32) as usize,
+            sync_clock: None,
             frame_callback: Some(Arc::new(move |_target| {
                 let _ = cb_tx.send(PumpSignal::Wake);
             })),
@@ -443,6 +445,304 @@ pub fn decoded_to_frame_input(media_key: &str, frame: &DecodedFrame) -> Result<F
             let raw: Arc<[u8]> = Arc::from(cpu.as_bytes());
             FrameInput::from_bgra(media_key, generation, cpu.width, cpu.height, Some(stride), raw)
                 .map_err(|e| e.to_string())
+        }
+    }
+}
+
+struct LayeredVideoLayerPump {
+    layer_index: usize,
+    media_key: String,
+    stream_id: u64,
+    consumer: FrameConsumer,
+}
+
+struct LayeredVideoActive {
+    scene_path: PathBuf,
+    players: Vec<VideoPlayer>,
+    active: Arc<AtomicBool>,
+    pump_tx: Sender<PumpSignal>,
+    pump_handle: Option<JoinHandle<()>>,
+}
+
+/// Manages synchronized multi-layer video decoding for layered parallax scenes.
+///
+/// Lazy-allocated: spawns zero threads and zero FFmpeg decoders when inactive or
+/// when displaying static image layered scenes.
+pub struct LayeredVideoController {
+    renderer: Arc<dyn RendererBackend>,
+    settings: Mutex<VideoSettings>,
+    inner: Mutex<Option<LayeredVideoActive>>,
+}
+
+impl LayeredVideoController {
+    pub fn new(renderer: Arc<dyn RendererBackend>, settings: VideoSettings) -> Self {
+        Self {
+            renderer,
+            settings: Mutex::new(settings),
+            inner: Mutex::new(None),
+        }
+    }
+
+    pub fn update_settings(&self, settings: VideoSettings) {
+        *self.settings.lock().expect("layered video settings poisoned") = settings;
+    }
+
+    pub fn is_playing_scene(&self, scene_path: &Path) -> bool {
+        let guard = self.inner.lock().expect("layered video mutex poisoned");
+        let Some(st) = guard.as_ref() else {
+            return false;
+        };
+        st.scene_path == scene_path && st.players.iter().all(VideoPlayer::is_ready)
+    }
+
+    fn resolve_hw_accel(&self, cfg_video: &VideoSettings) -> HwAccelPreference {
+        match std::env::var("BGPICKER_VIDEO_HW")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("cuda-first") => HwAccelPreference::CudaFirst,
+            Some("cuda") => HwAccelPreference::CudaOnly,
+            Some("vaapi") => HwAccelPreference::VaapiOnly,
+            Some("software") => HwAccelPreference::SoftwareOnly,
+            Some("auto") => HwAccelPreference::Auto,
+            _ => match cfg_video.hw_accel {
+                VideoHwAccelPref::CudaFirst => HwAccelPreference::CudaFirst,
+                VideoHwAccelPref::Cuda => HwAccelPreference::CudaOnly,
+                VideoHwAccelPref::Vaapi => HwAccelPreference::VaapiOnly,
+                VideoHwAccelPref::Software => HwAccelPreference::SoftwareOnly,
+                VideoHwAccelPref::Auto => {
+                    if self.renderer.prefers_cuda_decode() {
+                        HwAccelPreference::CudaFirst
+                    } else {
+                        HwAccelPreference::Auto
+                    }
+                }
+            },
+        }
+    }
+
+    /// Opens all video layers in parallel with a shared phase-locked playback clock,
+    /// waits until every layer has decoded Frame 0, and returns the initial frames.
+    pub fn open_and_wait(
+        &self,
+        scene_path: &Path,
+        layers: &[(usize, PathBuf)],
+        timeout: Duration,
+    ) -> Result<Vec<(usize, FrameInput)>, String> {
+        self.stop();
+        if layers.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let cfg_video = self
+            .settings
+            .lock()
+            .expect("layered video settings poisoned")
+            .clone();
+        let hw_accel = self.resolve_hw_accel(&cfg_video);
+        let sync_clock = Arc::new(SharedPlaybackClock::new());
+        let (pump_tx, pump_rx) = mpsc::channel::<PumpSignal>();
+
+        let mut players: Vec<VideoPlayer> = Vec::with_capacity(layers.len());
+        let mut layer_pumps = Vec::with_capacity(layers.len());
+
+        for (layer_index, path) in layers {
+            let cb_tx = pump_tx.clone();
+            let config = DecoderConfig {
+                hw_accel,
+                prefer_dmabuf: false,
+                cpu_format: CpuPixelFormat::Nv12,
+                sw_threads: cfg_video.sw_threads as usize,
+                vaapi_device: None,
+                looping: true,
+                overview_open: false,
+                min_ready_frames: 1,
+                backdrop_seed_frames: 0,
+                pace_frames: true,
+                buffer_pool_size: cfg_video.buffer_pool_size.clamp(3, 32) as usize,
+                sync_clock: Some(Arc::clone(&sync_clock)),
+                frame_callback: Some(Arc::new(move |_target| {
+                    let _ = cb_tx.send(PumpSignal::Wake);
+                })),
+            };
+            let mut player = match VideoPlayer::new(config) {
+                Ok(p) => p,
+                Err(err) => {
+                    for p in players {
+                        p.shutdown();
+                    }
+                    return Err(err.to_string());
+                }
+            };
+            let Some(consumer) = player.take_foreground() else {
+                player.shutdown();
+                for p in players {
+                    p.shutdown();
+                }
+                return Err("missing foreground consumer for layered video".into());
+            };
+            let stream_id = player.open(path);
+            let media_key = format!("layered:{layer_index}:{}", path.to_string_lossy());
+            players.push(player);
+            layer_pumps.push(LayeredVideoLayerPump {
+                layer_index: *layer_index,
+                media_key,
+                stream_id,
+                consumer,
+            });
+        }
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            let mut all_ready = true;
+            for (player, lp) in players.iter().zip(&layer_pumps) {
+                let snap = player.status();
+                if snap.stream_id != lp.stream_id || !snap.ready {
+                    all_ready = false;
+                }
+                if snap.stream_id == lp.stream_id && snap.state == PlaybackState::Error {
+                    let err = snap
+                        .last_error
+                        .unwrap_or_else(|| "layered video decoder error".into());
+                    for p in players {
+                        p.shutdown();
+                    }
+                    return Err(err);
+                }
+            }
+            if all_ready {
+                break;
+            }
+            if Instant::now() >= deadline {
+                for p in players {
+                    p.shutdown();
+                }
+                return Err(format!(
+                    "timed out waiting for layered video streams in {}",
+                    scene_path.display()
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut initial_frames = Vec::with_capacity(layer_pumps.len());
+        for lp in &mut layer_pumps {
+            let Some(decoded) = lp.consumer.latest().filter(|f| f.stream_id == lp.stream_id) else {
+                for p in players {
+                    p.shutdown();
+                }
+                return Err(format!(
+                    "layered video layer {} became ready without an initial frame",
+                    lp.layer_index
+                ));
+            };
+            match decoded_to_frame_input(&lp.media_key, &decoded) {
+                Ok(frame) => initial_frames.push((lp.layer_index, frame)),
+                Err(err) => {
+                    for p in players {
+                        p.shutdown();
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let active = Arc::new(AtomicBool::new(false));
+        let pump_active = Arc::clone(&active);
+        let pump_renderer = Arc::clone(&self.renderer);
+        let pump_handle = match thread::Builder::new()
+            .name("bgpicker-layered-video".into())
+            .spawn(move || {
+                run_layered_pump_loop(pump_rx, pump_active, layer_pumps, pump_renderer)
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                for p in players {
+                    p.shutdown();
+                }
+                return Err(format!("failed to spawn layered video pump thread: {e}"));
+            }
+        };
+
+        *self.inner.lock().expect("layered video mutex poisoned") = Some(LayeredVideoActive {
+            scene_path: scene_path.to_path_buf(),
+            players,
+            active,
+            pump_tx,
+            pump_handle: Some(pump_handle),
+        });
+
+        Ok(initial_frames)
+    }
+
+    pub fn activate(&self) {
+        if let Some(st) = self
+            .inner
+            .lock()
+            .expect("layered video mutex poisoned")
+            .as_ref()
+        {
+            st.active.store(true, Ordering::Release);
+            let _ = st.pump_tx.send(PumpSignal::Wake);
+        }
+    }
+
+    pub fn stop(&self) {
+        let taken = self
+            .inner
+            .lock()
+            .expect("layered video mutex poisoned")
+            .take();
+        if let Some(mut st) = taken {
+            st.active.store(false, Ordering::Release);
+            let _ = st.pump_tx.send(PumpSignal::Shutdown);
+            if let Some(handle) = st.pump_handle.take() {
+                let _ = handle.join();
+            }
+            for player in st.players {
+                player.shutdown();
+            }
+        }
+    }
+}
+
+impl Drop for LayeredVideoController {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run_layered_pump_loop(
+    rx: mpsc::Receiver<PumpSignal>,
+    active: Arc<AtomicBool>,
+    mut layers: Vec<LayeredVideoLayerPump>,
+    renderer: Arc<dyn RendererBackend>,
+) {
+    while let Ok(sig) = rx.recv() {
+        let mut should_exit = matches!(sig, PumpSignal::Shutdown);
+        while let Ok(more) = rx.try_recv() {
+            if matches!(more, PumpSignal::Shutdown) {
+                should_exit = true;
+            }
+        }
+        if should_exit {
+            break;
+        }
+        if !active.load(Ordering::Acquire) {
+            continue;
+        }
+
+        let mut batch = Vec::with_capacity(layers.len());
+        for lp in &mut layers {
+            if let Some(decoded) = lp.consumer.poll().filter(|f| f.stream_id == lp.stream_id) {
+                if let Ok(frame) = decoded_to_frame_input(&lp.media_key, &decoded) {
+                    batch.push((lp.layer_index, frame));
+                }
+            }
+        }
+        if !batch.is_empty() {
+            let _ = renderer.push_layered_video_frames(batch);
         }
     }
 }

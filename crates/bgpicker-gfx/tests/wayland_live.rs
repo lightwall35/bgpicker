@@ -337,8 +337,18 @@ fn layered_backdrop_syncs_parallax_with_overview_and_crossfades() {
 
     let spec = LayeredSceneSpec {
         images: vec![
-            LayeredImage { path: p1, travel: 0.0 },
-            LayeredImage { path: p2, travel: 0.05 },
+            LayeredImage {
+                path: p1,
+                travel: 0.0,
+                alpha: bgpicker_gfx::layered::LayerAlphaMode::None,
+                is_video: false,
+            },
+            LayeredImage {
+                path: p2,
+                travel: 0.05,
+                alpha: bgpicker_gfx::layered::LayerAlphaMode::None,
+                is_video: false,
+            },
         ],
         fit: LayeredFit::Cover,
         visualizer: None,
@@ -349,6 +359,7 @@ fn layered_backdrop_syncs_parallax_with_overview_and_crossfades() {
     handle
         .send(RenderCommand::ApplyLayered {
             spec,
+            initial_video_frames: Vec::new(),
             backdrop,
             transition: TransitionSpec::instant(),
             reply: reply_tx,

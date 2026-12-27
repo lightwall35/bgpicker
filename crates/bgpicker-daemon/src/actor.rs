@@ -37,7 +37,7 @@ use bgpicker_gfx::{
 
 use crate::layered::{self, Scene};
 use crate::renderer::{to_gfx_kawase, to_gfx_parallax, to_gfx_transition, RendererBackend};
-use crate::video::VideoBackend;
+use crate::video::{LayeredVideoController, VideoBackend};
 use crate::visualizer::{CavaStreamConfig, VisualizerFeeder};
 
 /// Snapshot shared lock-free/read-mostly with IPC status handlers so `status`
@@ -291,11 +291,14 @@ impl DaemonActor {
         };
 
         let visualizer = VisualizerFeeder::new(Arc::clone(&renderer));
+        let layered_video =
+            LayeredVideoController::new(Arc::clone(&renderer), global_config.video.clone());
         let mut runner = ActorRunner {
             paths,
             project_dir,
             renderer,
             video,
+            layered_video,
             visualizer,
             visualizer_enabled,
             visualizer_scene_palette,
@@ -355,6 +358,7 @@ struct ActorRunner {
     project_dir: PathBuf,
     renderer: Arc<dyn RendererBackend>,
     video: Arc<dyn VideoBackend>,
+    layered_video: LayeredVideoController,
     visualizer: VisualizerFeeder,
     visualizer_enabled: bool,
     visualizer_scene_palette: bool,
@@ -558,6 +562,7 @@ impl ActorRunner {
             },
             Request::Stop => {
                 self.video.stop();
+                self.layered_video.stop();
                 Response::ok_empty()
             }
             Request::ReloadSettings => match self.reload_settings_inner() {
@@ -675,6 +680,7 @@ impl ActorRunner {
         self.renderer
             .update_settings(to_gfx_parallax(next_cfg.parallax), to_gfx_kawase(&next.blur))?;
         self.video.update_settings(next.video.clone());
+        self.layered_video.update_settings(next.video.clone());
         if !self.paths.visualizer_state_file().exists() {
             self.visualizer_enabled = next.visualizer.enabled;
         }
@@ -920,12 +926,21 @@ impl ActorRunner {
                                 frame: None,
                             },
                         );
-                        spawn_layered_placeholder_cache_update(
-                            &self.paths,
-                            scene.spec,
-                            scene.preview,
-                            splash_target,
-                        );
+                        if scene.spec.has_video_layers() {
+                            spawn_placeholder_cache_update(
+                                &self.paths,
+                                &scene.preview,
+                                false,
+                                splash_target,
+                            );
+                        } else {
+                            spawn_layered_placeholder_cache_update(
+                                &self.paths,
+                                scene.spec,
+                                scene.preview,
+                                splash_target,
+                            );
+                        }
                     }
                 }
                 retire_startup_placeholders(&self.paths, &[]);
@@ -1144,6 +1159,7 @@ impl ActorRunner {
 
         // Halt any live video frame pushes BEFORE committing the static frame.
         self.video.stop();
+        self.layered_video.stop();
 
         let modes = FrameModeTargets {
             wallpaper_parallax: Some(fg_parallax),
@@ -1383,6 +1399,7 @@ impl ActorRunner {
             return Ok(());
         }
 
+        self.layered_video.stop();
         let ready = self.video.open_and_wait(
             &canonical,
             self.niri_state.overview_open,
@@ -1552,9 +1569,35 @@ impl ActorRunner {
         let cache_spec = needs_splash.then(|| scene.spec.clone());
         let same_scene = self.state.engine == EngineKind::Layered
             && self.state.layered_wallpaper.as_deref() == Some(scene.path.as_path());
+        let has_video_layers = scene.spec.has_video_layers();
+        if same_scene && has_video_layers && self.layered_video.is_playing_scene(&scene.path) {
+            return Ok(());
+        }
         let scene_layers = scene.spec.images.len();
         let scene_vis = scene.spec.visualizer.clone();
 
+        self.video.stop();
+        let initial_video_frames = if has_video_layers {
+            let video_layers = scene.spec.video_layers();
+            self.layered_video
+                .open_and_wait(&scene.path, &video_layers, Duration::from_secs(15))?
+        } else {
+            self.layered_video.stop();
+            Vec::new()
+        };
+
+        if let Err(err) =
+            self.renderer
+                .apply_layered(scene.spec, initial_video_frames, preview, transition)
+        {
+            if has_video_layers {
+                self.layered_video.stop();
+            }
+            return Err(err);
+        }
+        if has_video_layers {
+            self.layered_video.activate();
+        }
         if !same_scene {
             self.visualizer_layer_override = None;
         }
@@ -1562,11 +1605,7 @@ impl ActorRunner {
         self.active_layered_visualizer = scene_vis;
         self.state.engine = EngineKind::Layered;
         self.sync_visualizer();
-
-        self.renderer
-            .apply_layered(scene.spec, preview, transition)?;
         self.active_static_wallpaper = None;
-        self.video.stop();
         atomic_write_text(
             &self.paths.layered_wallpaper_file(),
             &scene.path.to_string_lossy(),
@@ -1586,12 +1625,21 @@ impl ActorRunner {
                     dst_size: splash_dst,
                     frame: None,
                 });
-                spawn_layered_placeholder_cache_update(
-                    &self.paths,
-                    spec,
-                    scene.preview,
-                    splash_target,
-                );
+                if has_video_layers {
+                    spawn_placeholder_cache_update(
+                        &self.paths,
+                        &scene.preview,
+                        false,
+                        splash_target,
+                    );
+                } else {
+                    spawn_layered_placeholder_cache_update(
+                        &self.paths,
+                        spec,
+                        scene.preview,
+                        splash_target,
+                    );
+                }
             }
         }
         Ok(())

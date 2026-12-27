@@ -157,7 +157,11 @@ impl RendererBackend for MockRenderer {
     }
 
     fn apply_layered(
-        &self, spec: LayeredSceneSpec, backdrop: FrameInput, transition: TransitionSpec,
+        &self,
+        spec: LayeredSceneSpec,
+        _initial_video_frames: Vec<(usize, FrameInput)>,
+        backdrop: FrameInput,
+        transition: TransitionSpec,
     ) -> Result<(), String> {
         self.ops.lock().unwrap().push(RecordedRenderOp::ApplyLayered {
             layers: spec.images.len(),

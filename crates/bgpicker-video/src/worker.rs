@@ -12,6 +12,40 @@ use crate::frame::{
 };
 use crate::triple_buffer::{triple_buffer, TripleConsumer, TripleProducer};
 
+/// Shared wall-clock anchor so multiple looping video layers stay phase-locked
+/// across every loop pass without accumulating seek/decode drift.
+#[derive(Debug, Default)]
+pub struct SharedPlaybackClock {
+    pass_anchor: Mutex<Option<(u64, Instant, u64)>>,
+}
+
+impl SharedPlaybackClock {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&self) {
+        if let Ok(mut guard) = self.pass_anchor.lock() {
+            *guard = None;
+        }
+    }
+
+    pub(crate) fn anchor_for_pass(&self, pass_index: u64, pts_ms: u64) -> (Instant, u64) {
+        let mut guard = self
+            .pass_anchor
+            .lock()
+            .expect("shared playback clock poisoned");
+        match *guard {
+            Some((p, wall, anchor_pts)) if p == pass_index => (wall, anchor_pts),
+            _ => {
+                let now = Instant::now();
+                *guard = Some((pass_index, now, pts_ms));
+                (now, pts_ms)
+            }
+        }
+    }
+}
+
 /// Configuration for [`VideoPlayer`].
 #[derive(Clone)]
 pub struct DecoderConfig {
@@ -26,6 +60,7 @@ pub struct DecoderConfig {
     pub backdrop_seed_frames: u32,
     pub pace_frames: bool,
     pub buffer_pool_size: usize,
+    pub sync_clock: Option<Arc<SharedPlaybackClock>>,
     pub frame_callback: Option<Arc<dyn Fn(FrameTarget) + Send + Sync>>,
 }
 
@@ -43,6 +78,7 @@ impl std::fmt::Debug for DecoderConfig {
             .field("backdrop_seed_frames", &self.backdrop_seed_frames)
             .field("pace_frames", &self.pace_frames)
             .field("buffer_pool_size", &self.buffer_pool_size)
+            .field("has_sync_clock", &self.sync_clock.is_some())
             .field("has_frame_callback", &self.frame_callback.is_some())
             .finish()
     }
@@ -62,6 +98,7 @@ impl Default for DecoderConfig {
             backdrop_seed_frames: 4,
             pace_frames: true,
             buffer_pool_size: 8,
+            sync_clock: None,
             frame_callback: None,
         }
     }
@@ -389,6 +426,7 @@ struct WorkerState {
     stream_id: u64,
     frame_seq: u64,
     frames_in_pass: u64,
+    pass_index: u64,
     fg_published: u64,
     bg_published: u64,
     last_frame: Option<Arc<DecodedFrame>>,
@@ -416,6 +454,7 @@ impl WorkerState {
         self.stream_id = stream_id;
         self.frame_seq = 0;
         self.frames_in_pass = 0;
+        self.pass_index = 0;
         self.last_frame = None;
         self.last_bg_seq = 0;
         self.backdrop_seed_remaining = self.config.backdrop_seed_frames;
@@ -473,6 +512,7 @@ impl WorkerState {
         self.stream_id = stream_id;
         self.frame_seq = 0;
         self.frames_in_pass = 0;
+        self.pass_index = 0;
         self.last_frame = None;
         self.last_bg_seq = 0;
         self.backdrop_seed_remaining = 0;
@@ -500,6 +540,7 @@ impl WorkerState {
         self.eof_paused = false;
         self.clock_anchor = None;
         self.frames_in_pass = 0;
+        self.pass_index = 0;
         self.backdrop_seed_remaining = self.config.backdrop_seed_frames;
         let paused = self.paused;
         self.status.update(|s| {
@@ -739,6 +780,7 @@ fn run_worker(
         stream_id: 0,
         frame_seq: 0,
         frames_in_pass: 0,
+        pass_index: 0,
         fg_published: 0,
         bg_published: 0,
         last_frame: None,
@@ -787,9 +829,20 @@ fn run_worker(
                 // Hold the first frame immediately on open/seek, pace subsequent frames by PTS.
                 let should_publish = if next_seq == 1 || state.clock_anchor.is_none() {
                     if state.config.pace_frames {
-                        state.clock_anchor = Some((Instant::now(), pts_ms));
+                        let anchor = if let Some(ref sync) = state.config.sync_clock {
+                            sync.anchor_for_pass(state.pass_index, pts_ms)
+                        } else {
+                            (Instant::now(), pts_ms)
+                        };
+                        state.clock_anchor = Some(anchor);
+                        if state.config.sync_clock.is_some() && next_seq > 1 {
+                            wait_until_pts(&cmd_rx, &mut state, pts_ms)
+                        } else {
+                            !drain_pending_commands(&cmd_rx, &mut state)
+                        }
+                    } else {
+                        !drain_pending_commands(&cmd_rx, &mut state)
                     }
-                    !drain_pending_commands(&cmd_rx, &mut state)
                 } else {
                     wait_until_pts(&cmd_rx, &mut state, pts_ms)
                 };
@@ -803,6 +856,7 @@ fn run_worker(
                         match dec.seek_ms(0) {
                             Ok(()) => {
                                 state.frames_in_pass = 0;
+                                state.pass_index = state.pass_index.saturating_add(1);
                                 state.clock_anchor = None;
                             }
                             Err(err) => {

@@ -42,7 +42,7 @@ use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
 
-use crate::blur::DualKawaseBlur;
+use crate::blur::{DualKawaseBlur, RenderTarget};
 use crate::egl::EglContext;
 use crate::error::{GfxError, Result};
 use crate::frame::FrameInput;
@@ -89,9 +89,14 @@ pub struct FrameModeTargets {
 pub enum RenderCommand {
     ApplyLayered {
         spec: LayeredSceneSpec,
+        initial_video_frames: Vec<(usize, FrameInput)>,
         backdrop: FrameInput,
         transition: TransitionSpec,
         reply: SyncSender<std::result::Result<(), String>>,
+    },
+    /// Feeds a synchronized batch of decoded video frames into active layered video slots.
+    PushLayeredVideoFrames {
+        frames: Vec<(usize, FrameInput)>,
     },
     ApplyFrame {
         frame: FrameInput,
@@ -363,7 +368,7 @@ impl LayerSurfaceSlot {
 
     fn clear_captured_transition(&mut self, gl: &glow::Context) {
         if let Some(transition) = self.captured_transition.take() {
-            transition.targets.destroy(gl);
+            transition.destroy(gl);
         }
     }
 
@@ -524,14 +529,28 @@ impl OutputSurfaceSet {
 
 struct LayeredTransition {
     from: LayeredScene,
+    from_vis_style: VisualizerStyle,
     timing: TransitionTiming,
 }
 
 // Flat media and layered scenes use different pipelines, so preserve the outgoing
-// viewport as a texture while the incoming pipeline keeps rendering live.
+// viewport while the incoming pipeline keeps rendering live.
 struct CapturedTransition {
     targets: WallpaperTransitionTargets,
+    /// Clean flat wallpaper snapshot (without baked visualizer) so live bouncing bars
+    /// with `outgoing_vis_style` can be re-composited over it every transition frame.
+    outgoing_clean: Option<RenderTarget>,
+    outgoing_vis_style: Option<VisualizerStyle>,
     timing: TransitionTiming,
+}
+
+impl CapturedTransition {
+    fn destroy(self, gl: &glow::Context) {
+        self.targets.destroy(gl);
+        if let Some(clean) = self.outgoing_clean {
+            clean.destroy(gl);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -593,6 +612,10 @@ struct WaylandApp {
     visualizer_style: VisualizerStyle,
     visualizer_bars: Option<Arc<[u16]>>,
     layered: Option<LayeredWallpaper>,
+    /// Preserves the outgoing layered scene + visualizer style strictly for the duration of
+    /// a `Layered -> Flat` transition so the sandwiched audio visualizer stays live until
+    /// the transition finishes, then is destroyed immediately.
+    outgoing_layered_for_flat: Option<(LayeredScene, VisualizerStyle)>,
     standalone_layered: bool,
     egl: EglContext,
     // Keep a Connection handle last so wl_display outlives all EGL/Wayland surfaces & EglContext.
@@ -807,6 +830,7 @@ impl WaylandApp {
     fn apply_layered(
         &mut self,
         spec: &LayeredSceneSpec,
+        initial_video_frames: &[(usize, FrameInput)],
         backdrop: FrameInput,
         transition_spec: TransitionSpec,
     ) -> Result<()> {
@@ -816,7 +840,13 @@ impl WaylandApp {
             ));
         }
         let gl = &self.egl.gl;
-        let scene = LayeredScene::load(gl, self.egl.is_gles, spec)?;
+        let scene = LayeredScene::load_with_frames(
+            gl,
+            self.egl.is_gles,
+            spec,
+            initial_video_frames,
+            self.egl.bgra_ext_supported,
+        )?;
         let started = Instant::now();
         let timing = TransitionTiming::new(transition_spec, started);
         let capture = self.layered.is_none()
@@ -828,6 +858,10 @@ impl WaylandApp {
                         .is_some_and(|b| b.captured_transition.is_some())
             });
         let captured = capture && self.capture_surfaces(timing);
+        let outgoing_vis_style = self.visualizer_style.clone();
+        if let Some((old_scene, _)) = self.outgoing_layered_for_flat.take() {
+            old_scene.destroy(&self.egl.gl);
+        }
         let transition = self.layered.take().and_then(|previous| {
             if let Some(older) = previous.transition {
                 older.from.destroy(&self.egl.gl);
@@ -835,6 +869,7 @@ impl WaylandApp {
             if !captured && let Some(timing) = timing {
                 Some(LayeredTransition {
                     from: previous.scene,
+                    from_vis_style: outgoing_vis_style,
                     timing,
                 })
             } else {
@@ -874,11 +909,14 @@ impl WaylandApp {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn capture_slot(
         gl: &glow::Context,
         programs: &ShaderPrograms,
         slot: &mut LayerSurfaceSlot,
         layered: Option<&LayeredWallpaper>,
+        outgoing_layered_for_flat: Option<&(LayeredScene, VisualizerStyle)>,
+        visualizer_style: Option<&VisualizerStyle>,
         zoom: f32,
         kawase: KawaseSettings,
         timing: Option<TransitionTiming>,
@@ -886,8 +924,26 @@ impl WaylandApp {
         let next = timing
             .filter(|_| slot.configured && slot.has_media() && slot.media_committed_serial > 0)
             .and_then(|timing| {
-                match capture_wallpaper(gl, programs, slot, layered, zoom, kawase, timing.started) {
-                    Ok(targets) => Some(CapturedTransition { targets, timing }),
+                let want_live_flat_vis = slot.pipeline.role == LayerRole::Wallpaper
+                    && layered.is_none()
+                    && visualizer_style.is_some_and(|s| s.enabled);
+                match capture_wallpaper(
+                    gl,
+                    programs,
+                    slot,
+                    layered,
+                    outgoing_layered_for_flat,
+                    want_live_flat_vis,
+                    zoom,
+                    kawase,
+                    timing.started,
+                ) {
+                    Ok((targets, outgoing_clean)) => Some(CapturedTransition {
+                        targets,
+                        outgoing_clean,
+                        outgoing_vis_style: visualizer_style.cloned(),
+                        timing,
+                    }),
                     Err(err) => {
                         warn!("bgpicker-gfx could not capture outgoing surface: {err}");
                         None
@@ -901,6 +957,7 @@ impl WaylandApp {
 
     fn capture_surfaces(&mut self, timing: Option<TransitionTiming>) -> bool {
         let gl = &self.egl.gl;
+        let vis_style = self.visualizer_style.enabled.then_some(&self.visualizer_style);
         let mut captured = false;
         for out in &mut self.outputs {
             captured |= Self::capture_slot(
@@ -908,6 +965,8 @@ impl WaylandApp {
                 &self.programs,
                 &mut out.wallpaper,
                 self.layered.as_ref(),
+                self.outgoing_layered_for_flat.as_ref(),
+                vis_style,
                 self.active.parallax.zoom,
                 self.active.kawase,
                 timing,
@@ -918,6 +977,8 @@ impl WaylandApp {
                     &self.programs,
                     b,
                     self.layered.as_ref(),
+                    None,
+                    None,
                     self.active.parallax.zoom,
                     self.active.kawase,
                     timing,
@@ -930,9 +991,37 @@ impl WaylandApp {
     fn on_flat_wallpaper_applied(&mut self, transition: TransitionSpec, now: Instant) {
         let timing = TransitionTiming::new(transition, now);
         if !self.standalone_layered && self.layered.is_some() {
-            self.capture_surfaces(timing);
-            self.clear_managed_layered();
+            let captured = self.capture_surfaces(timing);
+            if let Some((older, _)) = self.outgoing_layered_for_flat.take() {
+                older.destroy(&self.egl.gl);
+            }
+            if captured && self.visualizer_style.enabled {
+                // Keep the outgoing layered scene alive strictly for this transition so its
+                // sandwiched visualizer keeps bouncing live behind foreground layers.
+                if let Some(previous) = self.layered.take() {
+                    if let Some(prev_trans) = previous.transition {
+                        prev_trans.from.destroy(&self.egl.gl);
+                    }
+                    self.outgoing_layered_for_flat =
+                        Some((previous.scene, self.visualizer_style.clone()));
+                    for out in &mut self.outputs {
+                        out.wallpaper.layered = false;
+                        out.wallpaper.clear_transition_targets(&self.egl.gl);
+                        if let Some(ref mut b) = out.backdrop {
+                            b.layered = false;
+                            b.needs_overview_sync = false;
+                            b.clear_layered_blur(&self.egl.gl);
+                            b.clear_transition_targets(&self.egl.gl);
+                        }
+                    }
+                }
+            } else {
+                self.clear_managed_layered();
+            }
         } else if timing.is_none() {
+            if let Some((older, _)) = self.outgoing_layered_for_flat.take() {
+                older.destroy(&self.egl.gl);
+            }
             for out in &mut self.outputs {
                 out.wallpaper.clear_captured_transition(&self.egl.gl);
                 if let Some(ref mut b) = out.backdrop {
@@ -975,14 +1064,41 @@ impl WaylandApp {
         match cmd {
             RenderCommand::ApplyLayered {
                 spec,
+                initial_video_frames,
                 backdrop,
                 transition,
                 reply,
             } => {
                 let result = self
-                    .apply_layered(&spec, backdrop, transition)
+                    .apply_layered(&spec, &initial_video_frames, backdrop, transition)
                     .map_err(|e| e.to_string());
                 let _ = reply.send(result);
+            }
+            RenderCommand::PushLayeredVideoFrames { frames } => {
+                let Some(ref mut layered) = self.layered else {
+                    return;
+                };
+                let mut any_uploaded = false;
+                for (layer_index, frame) in &frames {
+                    match layered.scene.update_layer_frame(
+                        &self.egl.gl,
+                        *layer_index,
+                        frame,
+                        self.egl.bgra_ext_supported,
+                    ) {
+                        Ok(uploaded) => any_uploaded |= uploaded,
+                        Err(err) => {
+                            warn!("bgpicker-gfx layered video layer {layer_index} upload failed: {err}");
+                        }
+                    }
+                }
+                if any_uploaded {
+                    for out in &mut self.outputs {
+                        if out.wallpaper.has_media() {
+                            out.wallpaper.pipeline.mark_dirty();
+                        }
+                    }
+                }
             }
             RenderCommand::ApplyFrame {
                 frame,
@@ -1344,6 +1460,9 @@ impl WaylandApp {
             }
             RenderCommand::Clear => {
                 self.clear_managed_layered();
+                if let Some((older, _)) = self.outgoing_layered_for_flat.take() {
+                    older.destroy(&self.egl.gl);
+                }
                 self.active.wallpaper_frame = None;
                 self.active.backdrop_frame = None;
                 for out in &mut self.outputs {
@@ -1408,6 +1527,7 @@ impl WaylandApp {
                 qh,
                 &mut out.wallpaper,
                 self.layered.as_ref(),
+                self.outgoing_layered_for_flat.as_ref(),
                 self.visualizer.as_ref(),
                 dt_s,
                 zoom,
@@ -1431,12 +1551,23 @@ impl WaylandApp {
                     b,
                     self.layered.as_ref().filter(|_| b.layered),
                     None,
+                    None,
                     dt_s,
                     zoom,
                     kawase,
                     now,
                 );
             }
+        }
+        if self.outgoing_layered_for_flat.is_some()
+            && self
+                .outputs
+                .iter()
+                .all(|out| out.wallpaper.captured_transition.is_none())
+            && let Some((older, _)) = self.outgoing_layered_for_flat.take()
+        {
+            let _ = self.egl.make_fallback_current();
+            older.destroy(&self.egl.gl);
         }
         self.sync_snapshots();
         let _ = self._conn.flush();
@@ -1466,6 +1597,7 @@ fn render_slot(
     qh: &QueueHandle<WaylandApp>,
     slot: &mut LayerSurfaceSlot,
     layered: Option<&LayeredWallpaper>,
+    outgoing_layered_for_flat: Option<&(LayeredScene, VisualizerStyle)>,
     visualizer: Option<&VisualizerPass>,
     dt_s: f32,
     zoom: f32,
@@ -1496,6 +1628,7 @@ fn render_slot(
         None,
         slot,
         layered,
+        outgoing_layered_for_flat,
         visualizer,
         zoom,
         kawase,
@@ -1526,31 +1659,54 @@ fn render_slot(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_wallpaper(
     gl: &glow::Context,
     programs: &ShaderPrograms,
     slot: &mut LayerSurfaceSlot,
     layered: Option<&LayeredWallpaper>,
+    outgoing_layered_for_flat: Option<&(LayeredScene, VisualizerStyle)>,
+    keep_clean_copy: bool,
     zoom: f32,
     kawase: KawaseSettings,
     now: Instant,
-) -> Result<WallpaperTransitionTargets> {
-    let targets = WallpaperTransitionTargets::new(gl, (slot.pixel_width, slot.pixel_height))?;
+) -> Result<(WallpaperTransitionTargets, Option<RenderTarget>)> {
+    let size = (slot.pixel_width, slot.pixel_height);
+    let targets = WallpaperTransitionTargets::new(gl, size)?;
+    let clean = if keep_clean_copy {
+        match RenderTarget::new(gl, size.0, size.1) {
+            Ok(rt) => Some(rt),
+            Err(err) => {
+                targets.destroy(gl);
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+    let capture_fbo = clean
+        .as_ref()
+        .map(|rt| rt.fbo)
+        .unwrap_or_else(|| targets.framebuffer(0));
     if let Err(err) = draw_slot(
         gl,
         programs,
-        Some(targets.framebuffer(0)),
+        Some(capture_fbo),
         slot,
         layered,
+        outgoing_layered_for_flat,
         None,
         zoom,
         kawase,
         now,
     ) {
+        if let Some(rt) = clean {
+            rt.destroy(gl);
+        }
         targets.destroy(gl);
         return Err(err);
     }
-    Ok(targets)
+    Ok((targets, clean))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1560,19 +1716,83 @@ fn draw_slot(
     framebuffer: Option<glow::Framebuffer>,
     slot: &mut LayerSurfaceSlot,
     layered: Option<&LayeredWallpaper>,
+    outgoing_layered_for_flat: Option<&(LayeredScene, VisualizerStyle)>,
     visualizer: Option<&VisualizerPass>,
     zoom: f32,
     kawase: KawaseSettings,
     now: Instant,
 ) -> Result<()> {
     let size = (slot.pixel_width, slot.pixel_height);
-    let captured = slot
+    let scale = (slot.scale_120 as f32 / 120.0).max(1.0);
+    let has_captured = slot
         .captured_transition
         .as_ref()
-        .filter(|transition| transition.targets.size() == size);
-    let target = captured
-        .map(|transition| transition.targets.framebuffer(1))
-        .or(framebuffer);
+        .is_some_and(|transition| transition.targets.size() == size);
+
+    // Refresh outgoing target (framebuffer 0) with live bouncing audio bars during cross-engine
+    // transitions so the visualizer never vanishes or freezes mid-transition.
+    if has_captured
+        && slot.pipeline.role == LayerRole::Wallpaper
+        && let Some(transition) = slot.captured_transition.as_ref()
+    {
+        let out_fbo = transition.targets.framebuffer(0);
+        if let Some((out_scene, out_style)) = outgoing_layered_for_flat {
+            let parallax = slot.pipeline.animated_progress();
+            out_scene.draw_with_visualizer_style(
+                gl,
+                Some(out_fbo),
+                size,
+                parallax,
+                scale,
+                visualizer,
+                Some(out_style),
+            );
+        } else if let Some(clean) = transition.outgoing_clean.as_ref() {
+            unsafe {
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(clean.fbo));
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(out_fbo));
+                gl.blit_framebuffer(
+                    0,
+                    0,
+                    size.0 as i32,
+                    size.1 as i32,
+                    0,
+                    0,
+                    size.0 as i32,
+                    size.1 as i32,
+                    glow::COLOR_BUFFER_BIT,
+                    glow::NEAREST,
+                );
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+            }
+            if let Some(vis) = visualizer
+                && let Some(out_style) = transition.outgoing_vis_style.as_ref()
+                && out_style.enabled
+            {
+                unsafe {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(out_fbo));
+                    gl.viewport(0, 0, size.0 as i32, size.1 as i32);
+                    gl.disable(glow::DEPTH_TEST);
+                    gl.enable(glow::BLEND);
+                    gl.blend_equation(glow::FUNC_ADD);
+                    gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+                }
+                vis.draw_with_style(gl, size, scale, 0.0, out_style);
+                unsafe {
+                    gl.disable(glow::BLEND);
+                }
+            }
+        }
+    }
+
+    let target = if has_captured {
+        slot.captured_transition
+            .as_ref()
+            .map(|transition| transition.targets.framebuffer(1))
+    } else {
+        framebuffer
+    };
     draw_slot_media(
         gl,
         programs,
@@ -1639,6 +1859,7 @@ fn draw_layered_composite(
                 parallax,
                 scale,
                 visualizer,
+                Some(&transition.from_vis_style),
                 transition.timing.spec,
                 transition.timing.progress(now),
             );
@@ -1739,6 +1960,9 @@ impl Drop for WaylandApp {
         }
         if let Some(layered) = self.layered.take() {
             layered.destroy(&self.egl.gl);
+        }
+        if let Some((older, _)) = self.outgoing_layered_for_flat.take() {
+            older.destroy(&self.egl.gl);
         }
         if let Some(vis) = self.visualizer.take() {
             vis.destroy(&self.egl.gl);
@@ -2086,6 +2310,7 @@ impl WaylandRenderer {
             visualizer_style: VisualizerStyle::default(),
             visualizer_bars: None,
             layered,
+            outgoing_layered_for_flat: None,
             standalone_layered,
             egl,
             _conn: conn.clone(),

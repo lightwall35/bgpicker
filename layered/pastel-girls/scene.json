@@ -1,4 +1,10 @@
 {
+  "fit": "cover",
+  "travel": [
+    0.026,
+    0.046,
+    0.066
+  ],
   "visualizer": {
     "after_layer": 1,
     "colors": [
