@@ -153,11 +153,29 @@ void main() {
     float start_x = (u_viewport.x - total_w) * 0.5 + u_x_shift;
     float rel_x = px.x - start_x;
     int idx = int(floor((rel_x + gap * 0.5) / pitch));
-    if (idx < 0 || idx >= u_bar_count) {
+
+    // Full-width spectrums mirror-extend smoothly beyond [0, u_bar_count) when shifted
+    // horizontally by layered parallax so neither screen edge ever shows an empty gap.
+    bool full_width = (total_w >= usable_w - 2.0 * pitch);
+    int sample_idx = idx;
+    if (full_width) {
+        if (px.x < pad.x || px.x > u_viewport.x - pad.x) {
+            discard;
+        }
+        if (idx < 0 || idx >= u_bar_count) {
+            if (u_bar_count > 1) {
+                int period = 2 * (u_bar_count - 1);
+                int m = ((idx % period) + period) % period;
+                sample_idx = (m >= u_bar_count) ? (period - m) : m;
+            } else {
+                sample_idx = 0;
+            }
+        }
+    } else if (idx < 0 || idx >= u_bar_count) {
         discard;
     }
 
-    vec2 rg = texelFetch(u_bars, ivec2(idx, 0), 0).rg;
+    vec2 rg = texelFetch(u_bars, ivec2(sample_idx, 0), 0).rg;
     float v = clamp((rg.r * 65280.0 + rg.g * 255.0) / 65535.0, 0.0, 1.0);
     float idle_h = max(u_bar_geom.w * s, 0.0);
     float bh = clamp(max(v * max_span, idle_h), 0.0, usable_h);

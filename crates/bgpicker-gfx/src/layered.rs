@@ -1479,4 +1479,62 @@ mod tests {
         assert!(at_mid[0] > 90 && at_mid[1] > 90, "expected blended red+green visualizer at t=0.5, got {at_mid:?}");
         assert!(at_end[0] > 200 && at_end[1] < 40, "expected red incoming visualizer at t=1, got {at_end:?}");
     }
+
+    #[test]
+    fn shifted_full_width_visualizer_fills_both_edges_without_gaps() {
+        use crate::visualizer::{VisualizerOrientation, VisualizerPass, VisualizerStyle};
+
+        let size = (128u32, 64u32);
+        let egl = EglContext::new_headless().unwrap();
+        let gl = &egl.gl;
+        let target = RenderTarget::new(gl, size.0, size.1).unwrap();
+        let mut vis = VisualizerPass::new(gl, egl.is_gles).unwrap();
+
+        let mut style = VisualizerStyle {
+            enabled: true,
+            after_layer: 1,
+            orientation: VisualizerOrientation::Center,
+            max_height: 1.0,
+            padding_x: 0.0,
+            padding_y: 0.0,
+            bar_width: 16.0,
+            bar_gap: 0.0,
+            bar_radius: 0.0,
+            idle_bar_height: 0.0,
+            opacity: 1.0,
+            ..VisualizerStyle::default()
+        };
+        style.set_palette(&[[0.0, 1.0, 0.0, 1.0]]);
+        vis.set_style(style);
+        vis.upload_bars(gl, &[u16::MAX; 8]);
+
+        let check_shift = |shift: f32| -> ([u8; 4], [u8; 4]) {
+            unsafe {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.fbo));
+                gl.viewport(0, 0, size.0 as i32, size.1 as i32);
+                gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            }
+            vis.draw(gl, size, 1.0, shift);
+            let mut left = [0u8; 4];
+            let mut right = [0u8; 4];
+            unsafe {
+                gl.read_pixels(4, 32, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut left)));
+                gl.read_pixels(124, 32, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut right)));
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            }
+            (left, right)
+        };
+
+        let (l_pos, r_pos) = check_shift(48.0);
+        let (l_neg, r_neg) = check_shift(-48.0);
+
+        vis.destroy(gl);
+        target.destroy(gl);
+
+        assert!(l_pos[1] > 200 && r_pos[1] > 200, "positive shift left empty edge: L={l_pos:?} R={r_pos:?}");
+        assert!(l_neg[1] > 200 && r_neg[1] > 200, "negative shift left empty edge: L={l_neg:?} R={r_neg:?}");
+    }
 }
