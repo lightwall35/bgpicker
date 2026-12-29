@@ -33,8 +33,8 @@ pub use global_config::{
 };
 pub use math::{clamp, file_url, geometry, mode_geometry, Geometry, ModeGeometry};
 pub use niri::{
-    niri_socket_path, NiriClientConfig, NiriError, NiriEvent, NiriState, NiriWatcher, Window,
-    WindowLayout, Workspace,
+    detect_niri_transparent_apps, niri_socket_path, NiriClientConfig, NiriError, NiriEvent,
+    NiriState, NiriWatcher, Window, WindowLayout, Workspace,
 };
 pub use paths::{
     atomic_write, atomic_write_text, expand_user_path, resolve_project_dir, BackdropParallax,

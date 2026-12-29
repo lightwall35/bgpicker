@@ -17,6 +17,7 @@ use crate::inotify::SettingsWatcher;
 use crate::ipc::IpcServer;
 use crate::renderer::{GfxRendererBackend, RendererBackend};
 use crate::video::{RealVideoBackend, VideoBackend};
+use crate::video_worker::{IsolatedVideoBackend, VideoWorkerHub};
 
 /// Options for starting [`DaemonInstance`].
 #[derive(Debug, Clone)]
@@ -95,10 +96,16 @@ impl DaemonInstance {
             Arc::new(GfxRendererBackend::connect_with_splash(splash)?);
         trace_startup("renderer_ready", "");
         let cfg = GlobalConfig::load_from_paths(&opts.paths).unwrap_or_default();
-        let video: Arc<dyn VideoBackend> = Arc::new(RealVideoBackend::with_settings(
-            Arc::clone(&renderer),
-            cfg.video,
-        ));
+        let video: Arc<dyn VideoBackend> =
+            if let Some(worker_bin) = VideoWorkerHub::discover_worker_bin(&opts.project_dir) {
+                let hub = VideoWorkerHub::new(worker_bin, Arc::clone(&renderer), cfg.video);
+                Arc::new(IsolatedVideoBackend::new(hub))
+            } else {
+                Arc::new(RealVideoBackend::with_settings(
+                    Arc::clone(&renderer),
+                    cfg.video,
+                ))
+            };
         Self::start_with_backends(opts, renderer, video)
     }
 

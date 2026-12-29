@@ -67,11 +67,13 @@ fn make_window(
 ) -> Window {
     Window {
         id,
+        app_id: None,
         workspace_id: Some(workspace_id),
         is_focused: focused,
         is_floating: floating,
         layout: Some(WindowLayout {
             pos_in_scrolling_layout: col.map(|c| vec![c, 1]),
+            window_size: None,
         }),
     }
 }
@@ -212,6 +214,7 @@ fn niri_layout_event_moves_focus_and_empty_workspace_centers() {
             2,
             WindowLayout {
                 pos_in_scrolling_layout: Some(vec![5, 1]),
+                window_size: None,
             },
         )],
     });

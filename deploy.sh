@@ -21,7 +21,7 @@ CHECK_ONLY=false
 DRY_RUN=false
 ADD_BINDS=true
 
-BGPICKER_BINS=(bgpickerctl bgpicker-daemon bgpicker-picker bgpicker-splash)
+BGPICKER_BINS=(bgpickerctl bgpicker-daemon bgpicker-video-worker bgpicker-picker bgpicker-splash)
 
 usage() {
     cat <<'EOF'

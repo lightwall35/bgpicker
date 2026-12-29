@@ -50,9 +50,15 @@ struct BgvDecoder {
     int draining;
     int eof_reached;
     int decoded_any_hw_frame;
+    int shared_hw_slot; // 0 = unshared, 1 = shared CUDA, 2 = shared default VAAPI
 };
 
 static pthread_once_t g_log_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t g_hw_pool_mutex = PTHREAD_MUTEX_INITIALIZER;
+static AVBufferRef *g_shared_cuda_ctx = NULL;
+static int g_shared_cuda_refs = 0;
+static AVBufferRef *g_shared_vaapi_ctx = NULL;
+static int g_shared_vaapi_refs = 0;
 
 static void init_quiet_log(void) {
     av_log_set_level(AV_LOG_ERROR);
@@ -174,7 +180,54 @@ static int open_codec_with_backend(
             return AVERROR(ENOSYS);
         }
 
-        if (hw_type == AV_HWDEVICE_TYPE_VAAPI) {
+        int shared_slot = 0;
+        if (hw_type == AV_HWDEVICE_TYPE_CUDA) {
+            pthread_mutex_lock(&g_hw_pool_mutex);
+            if (g_shared_cuda_ctx) {
+                hw_ctx = av_buffer_ref(g_shared_cuda_ctx);
+                ret = hw_ctx ? 0 : AVERROR(ENOMEM);
+                if (ret == 0) {
+                    g_shared_cuda_refs++;
+                    shared_slot = 1;
+                }
+            } else {
+                ret = av_hwdevice_ctx_create(&g_shared_cuda_ctx, AV_HWDEVICE_TYPE_CUDA, NULL, NULL, 0);
+                if (ret == 0) {
+                    hw_ctx = av_buffer_ref(g_shared_cuda_ctx);
+                    if (hw_ctx) {
+                        g_shared_cuda_refs = 1;
+                        shared_slot = 1;
+                    } else {
+                        av_buffer_unref(&g_shared_cuda_ctx);
+                        ret = AVERROR(ENOMEM);
+                    }
+                }
+            }
+            pthread_mutex_unlock(&g_hw_pool_mutex);
+        } else if (hw_type == AV_HWDEVICE_TYPE_VAAPI && (!opts || !opts->vaapi_device || opts->vaapi_device[0] == '\0')) {
+            pthread_mutex_lock(&g_hw_pool_mutex);
+            if (g_shared_vaapi_ctx) {
+                hw_ctx = av_buffer_ref(g_shared_vaapi_ctx);
+                ret = hw_ctx ? 0 : AVERROR(ENOMEM);
+                if (ret == 0) {
+                    g_shared_vaapi_refs++;
+                    shared_slot = 2;
+                }
+            } else {
+                ret = try_create_vaapi_device(NULL, &g_shared_vaapi_ctx);
+                if (ret == 0) {
+                    hw_ctx = av_buffer_ref(g_shared_vaapi_ctx);
+                    if (hw_ctx) {
+                        g_shared_vaapi_refs = 1;
+                        shared_slot = 2;
+                    } else {
+                        av_buffer_unref(&g_shared_vaapi_ctx);
+                        ret = AVERROR(ENOMEM);
+                    }
+                }
+            }
+            pthread_mutex_unlock(&g_hw_pool_mutex);
+        } else if (hw_type == AV_HWDEVICE_TYPE_VAAPI) {
             ret = try_create_vaapi_device(opts ? opts->vaapi_device : NULL, &hw_ctx);
         } else {
             ret = av_hwdevice_ctx_create(&hw_ctx, hw_type, NULL, NULL, 0);
@@ -187,11 +240,24 @@ static int open_codec_with_backend(
 
         dec->hw_pix_fmt = hw_fmt;
         dec->hw_device_type = hw_type;
+        dec->shared_hw_slot = shared_slot;
         ctx->opaque = dec;
         ctx->get_format = bgv_get_hw_format;
         ctx->hw_device_ctx = av_buffer_ref(hw_ctx);
         if (!ctx->hw_device_ctx) {
             av_buffer_unref(&hw_ctx);
+            if (shared_slot != 0) {
+                pthread_mutex_lock(&g_hw_pool_mutex);
+                if (shared_slot == 1 && --g_shared_cuda_refs <= 0) {
+                    g_shared_cuda_refs = 0;
+                    av_buffer_unref(&g_shared_cuda_ctx);
+                } else if (shared_slot == 2 && --g_shared_vaapi_refs <= 0) {
+                    g_shared_vaapi_refs = 0;
+                    av_buffer_unref(&g_shared_vaapi_ctx);
+                }
+                pthread_mutex_unlock(&g_hw_pool_mutex);
+                dec->shared_hw_slot = 0;
+            }
             avcodec_free_context(&ctx);
             return AVERROR(ENOMEM);
         }
@@ -206,8 +272,20 @@ static int open_codec_with_backend(
     ret = avcodec_open2(ctx, codec, NULL);
     if (ret < 0) {
         write_err(err_buf, err_buf_len, "avcodec_open2 failed", ret);
-        av_buffer_unref(&hw_ctx);
         avcodec_free_context(&ctx);
+        av_buffer_unref(&hw_ctx);
+        if (dec->shared_hw_slot != 0) {
+            pthread_mutex_lock(&g_hw_pool_mutex);
+            if (dec->shared_hw_slot == 1 && --g_shared_cuda_refs <= 0) {
+                g_shared_cuda_refs = 0;
+                av_buffer_unref(&g_shared_cuda_ctx);
+            } else if (dec->shared_hw_slot == 2 && --g_shared_vaapi_refs <= 0) {
+                g_shared_vaapi_refs = 0;
+                av_buffer_unref(&g_shared_vaapi_ctx);
+            }
+            pthread_mutex_unlock(&g_hw_pool_mutex);
+            dec->shared_hw_slot = 0;
+        }
         return ret;
     }
 
@@ -708,6 +786,18 @@ void bgv_close(BgvDecoder *dec) {
     }
     if (dec->hw_device_ctx) {
         av_buffer_unref(&dec->hw_device_ctx);
+    }
+    if (dec->shared_hw_slot != 0) {
+        pthread_mutex_lock(&g_hw_pool_mutex);
+        if (dec->shared_hw_slot == 1 && --g_shared_cuda_refs <= 0) {
+            g_shared_cuda_refs = 0;
+            av_buffer_unref(&g_shared_cuda_ctx);
+        } else if (dec->shared_hw_slot == 2 && --g_shared_vaapi_refs <= 0) {
+            g_shared_vaapi_refs = 0;
+            av_buffer_unref(&g_shared_vaapi_ctx);
+        }
+        pthread_mutex_unlock(&g_hw_pool_mutex);
+        dec->shared_hw_slot = 0;
     }
     if (dec->fmt_ctx) {
         avformat_close_input(&dec->fmt_ctx);

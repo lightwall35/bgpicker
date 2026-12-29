@@ -70,6 +70,7 @@ impl CavaStreamConfig {
              sensitivity = {}\n\
              lower_cutoff_freq = {}\n\
              higher_cutoff_freq = {}\n\
+             sleep_timer = 3\n\
              \n\
              [input]\n\
              source = auto\n\
@@ -98,6 +99,8 @@ impl CavaStreamConfig {
 struct RunningStream {
     cfg: CavaStreamConfig,
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    resume_flush: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -120,6 +123,8 @@ impl RunningStream {
 pub struct VisualizerFeeder {
     renderer: Arc<dyn RendererBackend>,
     running: Option<RunningStream>,
+    desired_cfg: Option<CavaStreamConfig>,
+    paused: bool,
 }
 
 impl VisualizerFeeder {
@@ -127,32 +132,65 @@ impl VisualizerFeeder {
         Self {
             renderer,
             running: None,
+            desired_cfg: None,
+            paused: false,
+        }
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        if self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        // Keep `cava` alive while paused so its `autosens` gain and smoothing envelope
+        // stay warm and never drop to zero when leaving fullscreen; simply gate GPU pushes.
+        if let Some(ref stream) = self.running {
+            stream.paused.store(paused, Ordering::Release);
+            if !paused {
+                stream.resume_flush.store(true, Ordering::Release);
+            }
+        } else if !paused {
+            if let Some(cfg) = self.desired_cfg.clone() {
+                self.start_stream(cfg);
+            }
         }
     }
 
     pub fn ensure_running(&mut self, cfg: CavaStreamConfig) {
+        self.desired_cfg = Some(cfg.clone());
+        self.start_stream(cfg);
+    }
+
+    fn start_stream(&mut self, cfg: CavaStreamConfig) {
         if let Some(ref cur) = self.running {
             if cur.cfg == cfg {
+                cur.paused.store(self.paused, Ordering::Release);
                 return;
             }
         }
-        self.stop();
+        self.stop_running_only();
 
         let stop = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(self.paused));
+        let resume_flush = Arc::new(AtomicBool::new(false));
         let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let stop_bg = Arc::clone(&stop);
+        let paused_bg = Arc::clone(&paused);
+        let resume_bg = Arc::clone(&resume_flush);
         let child_bg = Arc::clone(&child_slot);
         let renderer = Arc::clone(&self.renderer);
         let cfg_bg = cfg.clone();
 
         match thread::Builder::new()
             .name("bgpicker-cava".into())
-            .spawn(move || feeder_loop(cfg_bg, stop_bg, child_bg, renderer))
+            .spawn(move || feeder_loop(cfg_bg, stop_bg, paused_bg, resume_bg, child_bg, renderer))
         {
             Ok(handle) => {
                 self.running = Some(RunningStream {
                     cfg,
                     stop,
+                    paused,
+                    resume_flush,
                     child: child_slot,
                     thread: Some(handle),
                 });
@@ -163,10 +201,15 @@ impl VisualizerFeeder {
         }
     }
 
-    pub fn stop(&mut self) {
+    fn stop_running_only(&mut self) {
         if let Some(stream) = self.running.take() {
             stream.stop();
         }
+    }
+
+    pub fn stop(&mut self) {
+        self.desired_cfg = None;
+        self.stop_running_only();
     }
 }
 
@@ -240,6 +283,8 @@ fn spawn_cava_child(cfg: &CavaStreamConfig) -> Result<Child, String> {
 fn feeder_loop(
     cfg: CavaStreamConfig,
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    resume_flush: Arc<AtomicBool>,
     child_slot: Arc<Mutex<Option<Child>>>,
     renderer: Arc<dyn RendererBackend>,
 ) {
@@ -250,7 +295,9 @@ fn feeder_loop(
     let mut last_pushed: Vec<u16> = Vec::new();
 
     // Push an initial zero frame so idle bar heads appear immediately.
-    let _ = renderer.push_visualizer_frame(Arc::from(vec![0u16; bars]));
+    if !paused.load(Ordering::Acquire) {
+        let _ = renderer.push_visualizer_frame(Arc::from(vec![0u16; bars]));
+    }
 
     while !stop.load(Ordering::SeqCst) {
         let mut child = match spawn_cava_child(&cfg) {
@@ -281,11 +328,16 @@ fn feeder_loop(
             if stdout.read_exact(&mut raw).is_err() {
                 break;
             }
+            if paused.load(Ordering::Acquire) {
+                continue;
+            }
             for i in 0..bars {
                 parsed[i] = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
             }
 
-            let changed = last_pushed.len() != parsed.len()
+            let force_push = resume_flush.swap(false, Ordering::AcqRel);
+            let changed = force_push
+                || last_pushed.len() != parsed.len()
                 || parsed
                     .iter()
                     .zip(last_pushed.iter())

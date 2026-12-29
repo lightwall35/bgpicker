@@ -1,6 +1,8 @@
 //! Unified `FrameInput` and GPU `TextureSlot` abstractions so static images and
 //! async video frames drive the exact same layer pipeline.
 
+use std::fmt;
+use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -22,7 +24,77 @@ pub enum PixelFormat {
     Nv12 { y_stride: u32, uv_stride: u32 },
 }
 
-/// CPU-side frame payload shared cheaply via `Arc<[u8]>` between foreground
+/// Zero-copy shared byte backing for [`FrameInput`].
+///
+/// Accepts `Arc<[u8]>`, `Vec<u8>`, pooled decoded video frames, or `mmap`-backed
+/// cross-process `memfd` slots without copying pixel buffers.
+#[derive(Clone)]
+pub struct FrameDataBuf(Arc<dyn AsRef<[u8]> + Send + Sync>);
+
+impl FrameDataBuf {
+    pub fn new<T: AsRef<[u8]> + Send + Sync + 'static>(backing: T) -> Self {
+        Self(Arc::new(backing))
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        (*self.0).as_ref()
+    }
+}
+
+impl Deref for FrameDataBuf {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl AsRef<[u8]> for FrameDataBuf {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl fmt::Debug for FrameDataBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FrameDataBuf({} bytes)", self.as_bytes().len())
+    }
+}
+
+impl From<Arc<[u8]>> for FrameDataBuf {
+    fn from(v: Arc<[u8]>) -> Self {
+        Self::new(v)
+    }
+}
+
+impl From<Vec<u8>> for FrameDataBuf {
+    fn from(v: Vec<u8>) -> Self {
+        Self::new(v)
+    }
+}
+
+impl From<Box<[u8]>> for FrameDataBuf {
+    fn from(v: Box<[u8]>) -> Self {
+        Self::new(v)
+    }
+}
+
+impl<const N: usize> From<[u8; N]> for FrameDataBuf {
+    fn from(v: [u8; N]) -> Self {
+        Self::new(v)
+    }
+}
+
+impl From<&[u8]> for FrameDataBuf {
+    fn from(v: &[u8]) -> Self {
+        Self::new(v.to_vec())
+    }
+}
+
+/// CPU-side frame payload shared cheaply via [`FrameDataBuf`] between foreground
 /// (`bgpicker:wallpaper`) and backdrop (`bgpicker:backdrop`) layers without copying.
 #[derive(Debug, Clone)]
 pub struct FrameInput {
@@ -35,7 +107,7 @@ pub struct FrameInput {
     /// Row stride in bytes for packed formats (`Rgba8`/`Bgra8`). Ignored for `Nv12`.
     pub stride_bytes: u32,
     pub format: PixelFormat,
-    pub data: Arc<[u8]>,
+    pub data: FrameDataBuf,
 }
 
 impl FrameInput {
@@ -46,7 +118,7 @@ impl FrameInput {
         width: u32,
         height: u32,
         stride_bytes: Option<u32>,
-        data: impl Into<Arc<[u8]>>,
+        data: impl Into<FrameDataBuf>,
     ) -> Result<Self> {
         Self::new_packed(media_key, generation, width, height, stride_bytes, PixelFormat::Rgba8, data)
     }
@@ -58,7 +130,7 @@ impl FrameInput {
         width: u32,
         height: u32,
         stride_bytes: Option<u32>,
-        data: impl Into<Arc<[u8]>>,
+        data: impl Into<FrameDataBuf>,
     ) -> Result<Self> {
         Self::new_packed(media_key, generation, width, height, stride_bytes, PixelFormat::Bgra8, data)
     }
@@ -72,7 +144,7 @@ impl FrameInput {
         height: u32,
         y_stride: u32,
         uv_stride: u32,
-        data: impl Into<Arc<[u8]>>,
+        data: impl Into<FrameDataBuf>,
     ) -> Result<Self> {
         if width == 0 || height == 0 {
             return Err(GfxError::InvalidFrame("frame dimensions must be non-zero".into()));
@@ -112,7 +184,7 @@ impl FrameInput {
         height: u32,
         stride_bytes: Option<u32>,
         format: PixelFormat,
-        data: impl Into<Arc<[u8]>>,
+        data: impl Into<FrameDataBuf>,
     ) -> Result<Self> {
         if width == 0 || height == 0 {
             return Err(GfxError::InvalidFrame("frame dimensions must be non-zero".into()));

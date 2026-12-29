@@ -35,10 +35,18 @@ impl SharedPlaybackClock {
             .pass_anchor
             .lock()
             .expect("shared playback clock poisoned");
+        let now = Instant::now();
         match *guard {
-            Some((p, wall, anchor_pts)) if p == pass_index => (wall, anchor_pts),
+            Some((p, wall, anchor_pts))
+                if p == pass_index
+                    && pts_ms >= anchor_pts
+                    && now.saturating_duration_since(
+                        wall + Duration::from_millis(pts_ms - anchor_pts),
+                    ) < Duration::from_millis(250) =>
+            {
+                (wall, anchor_pts)
+            }
             _ => {
-                let now = Instant::now();
                 *guard = Some((pass_index, now, pts_ms));
                 (now, pts_ms)
             }
@@ -651,8 +659,15 @@ impl WorkerState {
             }
             Command::SetPaused(paused) => {
                 self.paused = paused;
+                // Always clear the local anchor on pause/resume so wall-clock time spent
+                // paused never causes catch-up fast-forwarding on resume. Reset the shared
+                // multi-layer clock on pause (never on resume, so sibling layers share the
+                // fresh post-resume anchor and stay phase-locked).
+                self.clock_anchor = None;
                 if paused {
-                    self.clock_anchor = None;
+                    if let Some(ref sync) = self.config.sync_clock {
+                        sync.reset();
+                    }
                 }
                 let eof = self.eof_paused;
                 let has_dec = self.decoder.is_some();
@@ -723,6 +738,12 @@ fn wait_until_pts(
     };
 
     let target = anchor_wall + Duration::from_millis(pts_ms - anchor_pts);
+    // Never fast-forward to catch up after pause, suspend, or scheduling stalls:
+    // if wall-clock drifted >250ms past this frame's target PTS, re-anchor smoothly to `now`.
+    if now.saturating_duration_since(target) >= Duration::from_millis(250) {
+        state.clock_anchor = Some((now, pts_ms));
+        return !drain_pending_commands(rx, state);
+    }
     loop {
         let now = Instant::now();
         if now >= target {

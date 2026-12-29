@@ -400,6 +400,24 @@ impl LayeredScene {
         initial_video_frames: &[(usize, FrameInput)],
         bgra_ext_supported: bool,
     ) -> Result<Self> {
+        Self::load_with_frames_bounded(
+            gl,
+            is_gles,
+            spec,
+            initial_video_frames,
+            bgra_ext_supported,
+            None,
+        )
+    }
+
+    pub(crate) fn load_with_frames_bounded(
+        gl: &glow::Context,
+        is_gles: bool,
+        spec: &LayeredSceneSpec,
+        initial_video_frames: &[(usize, FrameInput)],
+        bgra_ext_supported: bool,
+        max_dim_override: Option<u32>,
+    ) -> Result<Self> {
         spec.validate()?;
         let header = if is_gles {
             "#version 300 es\nprecision highp float;\nprecision highp int;\n"
@@ -436,7 +454,11 @@ impl LayeredScene {
                 uv_layer: gl.get_uniform_location(program, "u_uvLayer"),
             }
         };
-        let max_texture = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) }.clamp(1, 8192);
+        let hw_max = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) }.clamp(1, 8192) as u32;
+        let max_texture = match max_dim_override {
+            Some(cap) => cap.clamp(256, hw_max),
+            None => hw_max,
+        };
         let mut scene = Self {
             fit: spec.fit,
             size: (0, 0),
@@ -451,7 +473,7 @@ impl LayeredScene {
                 .iter()
                 .find(|(i, _)| *i == idx)
                 .map(|(_, f)| f);
-            if let Err(err) = scene.add_layer(gl, image, init_frame, max_texture as u32, bgra_ext_supported) {
+            if let Err(err) = scene.add_layer(gl, image, init_frame, max_texture, bgra_ext_supported) {
                 scene.destroy(gl);
                 return Err(err);
             }
@@ -842,6 +864,128 @@ impl WallpaperTransitionTargets {
             target.destroy(gl);
         }
     }
+}
+
+/// Renders a static layered scene on the CPU with matching geometry and alpha-over
+/// blending, returning tightly packed RGBA8 pixels.
+///
+/// Unlike [`render_composite_rgba`], this never initializes a headless Mesa/EGL context,
+/// preventing `llvmpipe`/`libLLVM` from being loaded into long-lived daemon processes.
+pub fn render_composite_rgba_cpu(
+    spec: &LayeredSceneSpec,
+    size: (u32, u32),
+    progress: f32,
+) -> Result<Vec<u8>> {
+    let (vw_u, vh_u) = size;
+    if vw_u == 0 || vh_u == 0 || vw_u.max(vh_u) > 8192 {
+        return Err(GfxError::InvalidFrame(
+            "preview size must be 1–8192 per axis".into(),
+        ));
+    }
+    spec.validate()?;
+    if spec.has_video_layers() {
+        return Err(GfxError::InvalidFrame(
+            "CPU layered composite only supports static image layers".into(),
+        ));
+    }
+
+    let mut base_dims: Option<(u32, u32)> = None;
+    let max_travel = spec
+        .images
+        .iter()
+        .map(|l| l.travel.abs())
+        .fold(0.0_f32, f32::max);
+
+    let mut out = vec![0u8; (vw_u as usize) * (vh_u as usize) * 4];
+    let (vw, vh) = (vw_u as f32, vh_u as f32);
+    let spread = 1.0 - 2.0 * progress.clamp(0.0, 1.0);
+
+    for (index, layer) in spec.images.iter().enumerate() {
+        let decoded = image::open(&layer.path)
+            .map_err(|err| GfxError::ImageDecode {
+                path: layer.path.display().to_string(),
+                detail: err.to_string(),
+            })?
+            .into_rgba8();
+        let (rw, rh) = decoded.dimensions();
+        let logical = LayeredScene::logical_size_for(rw, rh, layer.alpha);
+        let (lw, lh) = match base_dims {
+            None => {
+                base_dims = Some(logical);
+                logical
+            }
+            Some(expected) => expected,
+        };
+
+        let scale_fit = match spec.fit {
+            LayeredFit::Cover => {
+                (vw / (lw as f32 * (1.0 - 2.0 * max_travel))).max(vh / lh as f32)
+            }
+            LayeredFit::Extend => (vw / lw as f32).min(vh / lh as f32),
+        };
+        let cw = (lw as f32 * scale_fit).max(1.0);
+        let ch = (lh as f32 * scale_fit).max(1.0);
+        let cw_u = cw.round().max(1.0) as u32;
+        let ch_u = ch.round().max(1.0) as u32;
+        let x0 = ((vw - cw) * 0.5 + spread * layer.travel * cw).round() as i64;
+        let y0 = ((vh - ch) * 0.5).round() as i64;
+
+        let scaled = imageops::resize(&decoded, cw_u, ch_u, imageops::FilterType::Triangle);
+        let src_raw = scaled.as_raw();
+
+        if index == 0 {
+            for dy in 0..vh_u {
+                let sy = ((dy as i64) - y0).clamp(0, ch_u as i64 - 1) as u32;
+                let src_row = (sy as usize) * (cw_u as usize) * 4;
+                let dst_row = (dy as usize) * (vw_u as usize) * 4;
+                for dx in 0..vw_u {
+                    let sx = ((dx as i64) - x0).clamp(0, cw_u as i64 - 1) as u32;
+                    let si = src_row + (sx as usize) * 4;
+                    let di = dst_row + (dx as usize) * 4;
+                    out[di] = src_raw[si];
+                    out[di + 1] = src_raw[si + 1];
+                    out[di + 2] = src_raw[si + 2];
+                    out[di + 3] = 255;
+                }
+            }
+        } else {
+            let y_start = y0.max(0) as u32;
+            let y_end = (y0 + ch_u as i64).min(vh_u as i64).max(0) as u32;
+            let x_start = x0.max(0) as u32;
+            let x_end = (x0 + cw_u as i64).min(vw_u as i64).max(0) as u32;
+            for dy in y_start..y_end {
+                let sy = (dy as i64 - y0) as u32;
+                let src_row = (sy as usize) * (cw_u as usize) * 4;
+                let dst_row = (dy as usize) * (vw_u as usize) * 4;
+                for dx in x_start..x_end {
+                    let sx = (dx as i64 - x0) as u32;
+                    let si = src_row + (sx as usize) * 4;
+                    let a = u16::from(src_raw[si + 3]);
+                    if a == 0 {
+                        continue;
+                    }
+                    let di = dst_row + (dx as usize) * 4;
+                    if a == 255 {
+                        out[di] = src_raw[si];
+                        out[di + 1] = src_raw[si + 1];
+                        out[di + 2] = src_raw[si + 2];
+                        out[di + 3] = 255;
+                    } else {
+                        let inv = 255 - a;
+                        for c in 0..3 {
+                            out[di + c] =
+                                ((u16::from(src_raw[si + c]) * a + u16::from(out[di + c]) * inv
+                                    + 127)
+                                    / 255) as u8;
+                        }
+                        out[di + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out)
 }
 
 /// Renders the layered scene offscreen with the same shader and returns tightly packed RGBA8 pixels.

@@ -24,7 +24,7 @@ pub mod wayland;
 pub use blur::DualKawaseBlur;
 pub use egl::EglContext;
 pub use error::{GfxError, Result};
-pub use frame::{FrameInput, PixelFormat, SlotKind, TextureSlot};
+pub use frame::{FrameDataBuf, FrameInput, PixelFormat, SlotKind, TextureSlot};
 pub use layer::{LayerPipeline, LayerRole};
 pub use math::{
     KawaseSettings, ParallaxSettings, TransitionEffect, TransitionSpec, WallpaperGeometry,

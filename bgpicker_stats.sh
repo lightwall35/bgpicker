@@ -91,6 +91,8 @@ def find_bgpicker_pids() -> list[tuple[int, str]]:
 
         if exe_name == "bgpicker-daemon":
             found[pid] = "bgpicker-daemon"
+        elif exe_name == "bgpicker-video-worker":
+            found[pid] = "bgpicker-video-worker"
         elif exe_name == "bgpicker-picker":
             found[pid] = "bgpicker-picker"
         elif exe_name == "qs":
@@ -107,10 +109,11 @@ def find_bgpicker_pids() -> list[tuple[int, str]]:
 
     order = {
         "bgpicker-daemon": 0,
-        "bgpicker-picker": 1,
-        "qs (picker)": 2,
-        "swaybg-front": 3,
-        "swaybg-back": 4,
+        "bgpicker-video-worker": 1,
+        "bgpicker-picker": 2,
+        "qs (picker)": 3,
+        "swaybg-front": 4,
+        "swaybg-back": 5,
     }
     return sorted(found.items(), key=lambda item: (order.get(item[1], 99), item[0]))
 
@@ -237,7 +240,7 @@ def collect_and_print(sample_sec: float) -> None:
     gpu_map = read_nvidia_gpu_stats({pid for pid, _ in procs})
 
     header = " ".join([
-        ljust_disp("进程", 18),
+        ljust_disp("进程", 22),
         rjust_disp("PID", 7),
         rjust_disp("CPU%", 6),
         rjust_disp("线程", 4),
@@ -291,7 +294,7 @@ def collect_and_print(sample_sec: float) -> None:
             has_vram = True
 
         print(" ".join([
-            ljust_disp(label, 18),
+            ljust_disp(label, 22),
             rjust_disp(str(pid), 7),
             rjust_disp(f"{cpu_pct:.1f}%", 6),
             rjust_disp(str(threads), 4),
@@ -304,7 +307,7 @@ def collect_and_print(sample_sec: float) -> None:
 
     print(sep)
     print(" ".join([
-        ljust_disp("合计", 18),
+        ljust_disp("合计", 22),
         rjust_disp("-", 7),
         rjust_disp(f"{tot_cpu:.1f}%", 6),
         rjust_disp(str(tot_threads), 4),

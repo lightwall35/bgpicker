@@ -831,7 +831,7 @@ impl WaylandApp {
         &mut self,
         spec: &LayeredSceneSpec,
         initial_video_frames: &[(usize, FrameInput)],
-        backdrop: FrameInput,
+        _backdrop: FrameInput,
         transition_spec: TransitionSpec,
     ) -> Result<()> {
         if self.standalone_layered {
@@ -839,13 +839,21 @@ impl WaylandApp {
                 "standalone scene is fixed at launch".into(),
             ));
         }
+        let max_out_dim = self
+            .outputs
+            .iter()
+            .map(|o| o.wallpaper.pixel_width.max(o.wallpaper.pixel_height))
+            .max()
+            .unwrap_or(2560);
+        let layered_tex_cap = ((max_out_dim as f32 * 1.35).ceil() as u32).clamp(2560, 4096);
         let gl = &self.egl.gl;
-        let scene = LayeredScene::load_with_frames(
+        let scene = LayeredScene::load_with_frames_bounded(
             gl,
             self.egl.is_gles,
             spec,
             initial_video_frames,
             self.egl.bgra_ext_supported,
+            Some(layered_tex_cap),
         )?;
         let started = Instant::now();
         let timing = TransitionTiming::new(transition_spec, started);
@@ -886,7 +894,7 @@ impl WaylandApp {
         });
         self.last_tick = started;
         self.active.wallpaper_frame = None;
-        self.active.backdrop_frame = Some(backdrop);
+        self.active.backdrop_frame = None;
         self.active.wallpaper_parallax = true;
         let bg_parallax = self.active.backdrop_parallax;
         for out in &mut self.outputs {
@@ -1240,9 +1248,16 @@ impl WaylandApp {
                 if self.layered.is_some() {
                     return;
                 }
-                self.active.wallpaper_frame = Some(frame.clone());
-                if sync_backdrop {
-                    self.active.backdrop_frame = Some(frame.clone());
+                if self.outputs.is_empty() {
+                    self.active.wallpaper_frame = Some(frame.clone());
+                    if sync_backdrop {
+                        self.active.backdrop_frame = Some(frame.clone());
+                    }
+                } else {
+                    self.active.wallpaper_frame = None;
+                    if sync_backdrop {
+                        self.active.backdrop_frame = None;
+                    }
                 }
                 for out in &mut self.outputs {
                     let _ = out.wallpaper.pipeline.push_video_frame(

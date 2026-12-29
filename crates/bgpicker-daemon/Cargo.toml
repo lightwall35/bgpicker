@@ -12,6 +12,10 @@ path = "src/bin/bgpicker-daemon.rs"
 name = "bgpickerctl"
 path = "src/bin/bgpickerctl.rs"
 
+[[bin]]
+name = "bgpicker-video-worker"
+path = "src/bin/bgpicker-video-worker.rs"
+
 [dependencies]
 bgpicker-core = { path = "../bgpicker-core" }
 bgpicker-gfx = { path = "../bgpicker-gfx" }

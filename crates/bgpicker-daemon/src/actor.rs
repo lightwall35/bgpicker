@@ -26,13 +26,16 @@ use bgpicker_core::protocol::{
     OutputStatus, Request, Response, ResponseData, VideoModeAction, VisualizerAction,
 };
 use bgpicker_core::{
-    effective_transition_type, extract_matugen_palette, load_persisted_with_startup,
-    read_splash_header, retire_startup_placeholders, set_runtime_transition,
-    sync_runtime_transition_with_config, wallpaper_palette_key, write_splash_bin_from_packed,
-    BlurSettings, GlobalConfig, PaletteMediaKind, ResolvedMediaDirs, VisualizerPaletteStore,
+    detect_niri_transparent_apps, effective_transition_type, extract_matugen_palette,
+    load_persisted_with_startup, read_splash_header, retire_startup_placeholders,
+    set_runtime_transition, sync_runtime_transition_with_config, wallpaper_palette_key,
+    write_splash_bin_from_packed, BlurSettings, GlobalConfig, PaletteMediaKind, ResolvedMediaDirs,
+    VisualizerPaletteStore,
 };
 pub use bgpicker_core::list_videos_sorted;
-use bgpicker_gfx::layered::{render_composite_rgba, LayeredSceneSpec, SceneVisualizerOverride};
+use bgpicker_gfx::layered::{
+    render_composite_rgba_cpu, LayeredSceneSpec, SceneVisualizerOverride,
+};
 use bgpicker_gfx::{
     FrameInput, FrameModeTargets, LayerTargets, PixelFormat, TransitionSpec, VisualizerOrientation,
     VisualizerStyle,
@@ -308,8 +311,13 @@ impl DaemonActor {
         };
 
         let visualizer = VisualizerFeeder::new(Arc::clone(&renderer));
-        let layered_video =
-            LayeredVideoController::new(Arc::clone(&renderer), global_config.video.clone());
+        let layered_video = LayeredVideoController::new_with_hub(
+            Arc::clone(&renderer),
+            global_config.video.clone(),
+            video.worker_hub(),
+        );
+        let transparent_apps =
+            build_effective_transparent_apps(&paths, &global_config.video.transparent_apps);
         let mut runner = ActorRunner {
             self_tx,
             paths,
@@ -332,6 +340,8 @@ impl DaemonActor {
             config,
             niri_connected: false,
             niri_state: NiriState::initial(),
+            fullscreen_paused: false,
+            transparent_apps,
             last_output_progress: std::collections::HashMap::new(),
             last_error: config_err,
             restored_once: false,
@@ -397,6 +407,8 @@ struct ActorRunner {
     config: BgPickerConfig,
     niri_connected: bool,
     niri_state: NiriState,
+    fullscreen_paused: bool,
+    transparent_apps: Vec<String>,
     last_output_progress: std::collections::HashMap<String, f32>,
     last_error: Option<String>,
     restored_once: bool,
@@ -537,8 +549,11 @@ impl ActorRunner {
         }
 
         if !connected {
+            self.sync_occlusion_pause();
             return;
         }
+
+        self.sync_occlusion_pause();
 
         let mut output_names: Vec<String> = self
             .renderer
@@ -736,8 +751,11 @@ impl ActorRunner {
                 log::warn!("BgPicker: keeping previous visualizer palettes after reload error: {err}");
             }
         }
+        self.transparent_apps =
+            build_effective_transparent_apps(&self.paths, &next.video.transparent_apps);
         self.global_config = next;
         self.config = next_cfg;
+        self.sync_occlusion_pause();
         self.sync_visualizer();
         Ok(())
     }
@@ -1190,7 +1208,7 @@ impl ActorRunner {
 
         let frame = self
             .renderer
-            .decode_image(&canonical, self.config.parallax.max_texture_size)?;
+            .decode_image(&canonical, self.effective_max_texture_size())?;
         let splash_dst = self.target_splash_pixel_size();
         let splash_bin = self.paths.startup_splash_fg_bin_file();
         let splash_target = (self.state.placeholder_cache
@@ -1244,6 +1262,9 @@ impl ActorRunner {
         self.active_layered_layer_count = None;
         self.active_layered_visualizer = None;
         self.active_layered_preview = None;
+        if self.fullscreen_paused {
+            self.video.set_paused(true);
+        }
         self.sync_visualizer();
 
         spawn_compat_blur_update(&self.paths, &canonical, &self.global_config.blur);
@@ -1533,11 +1554,51 @@ impl ActorRunner {
         self.active_layered_layer_count = None;
         self.active_layered_visualizer = None;
         self.active_layered_preview = None;
+        if self.fullscreen_paused {
+            self.video.set_paused(true);
+        }
         self.sync_visualizer();
         if self.state.placeholder_cache {
             spawn_placeholder_cache_update(&self.paths, &canonical, true, splash_target);
         }
         Ok(())
+    }
+
+    fn sync_occlusion_pause(&mut self) {
+        let occluded = if self.niri_connected && self.global_config.video.pause_on_fullscreen {
+            let outputs: Vec<(String, u32, u32)> = self
+                .renderer
+                .snapshots()
+                .into_iter()
+                .map(|o| (o.name, o.wallpaper.logical_size.0, o.wallpaper.logical_size.1))
+                .collect();
+            self.niri_state
+                .is_fully_occluded(&outputs, &self.transparent_apps)
+        } else {
+            false
+        };
+        if occluded != self.fullscreen_paused {
+            self.fullscreen_paused = occluded;
+            self.video.set_paused(occluded);
+            self.layered_video.set_paused(occluded);
+            self.visualizer.set_paused(occluded);
+        }
+    }
+
+    fn effective_max_texture_size(&self) -> u32 {
+        let cfg_max = self.config.parallax.max_texture_size.max(512);
+        let max_out_dim = self
+            .renderer
+            .snapshots()
+            .into_iter()
+            .map(|o| o.wallpaper.pixel_size.0.max(o.wallpaper.pixel_size.1))
+            .max()
+            .unwrap_or(0);
+        if max_out_dim == 0 {
+            return cfg_max.min(4096);
+        }
+        let needed = (max_out_dim as f64 * self.config.parallax.zoom.max(1.0) * 1.15).ceil() as u32;
+        needed.clamp(2560, cfg_max)
     }
 
     fn target_splash_pixel_size(&self) -> (u32, u32) {
@@ -1604,9 +1665,17 @@ impl ActorRunner {
         instant: bool,
         mark_restored: bool,
     ) -> Result<(), String> {
-        let preview = self
-            .renderer
-            .decode_image(&scene.preview, self.config.parallax.max_texture_size)?;
+        // Layered backdrop renders directly from `LayeredScene` on GPU, so avoid decoding
+        // a multi-megabyte preview RGBA8 bitmap on CPU; keep `media_key` for diagnostics/tests.
+        let preview = FrameInput::from_rgba(
+            scene.preview.to_string_lossy(),
+            0,
+            1,
+            1,
+            None,
+            vec![0u8, 0, 0, 255],
+        )
+        .map_err(|e| e.to_string())?;
         let instant = instant
             || (self.state.engine == EngineKind::Layered
                 && self.state.layered_wallpaper.as_deref() == Some(scene.path.as_path()));
@@ -1651,6 +1720,9 @@ impl ActorRunner {
         }
         if has_video_layers {
             self.layered_video.activate();
+            if self.fullscreen_paused {
+                self.layered_video.set_paused(true);
+            }
         }
         if !same_scene {
             self.visualizer_layer_override = None;
@@ -2086,9 +2158,11 @@ impl ActorRunner {
 
     fn cmd_clear_cache(&mut self) -> Result<ClearCacheReport, String> {
         let (rss_before_kib, pss_before_kib) = read_self_smaps_kib();
-        let video_backend_stopped = self.state.engine != EngineKind::Video;
+        let video_backend_stopped =
+            self.state.engine != EngineKind::Video && !self.layered_video.is_active();
         if video_backend_stopped {
             self.video.shutdown();
+            self.layered_video.shutdown();
         }
         self.renderer.trim_idle()?;
         trim_process_heap();
@@ -2304,7 +2378,7 @@ fn spawn_layered_placeholder_cache_update(
                 return;
             };
             let (w, h) = (splash.dst_size.0.max(1), splash.dst_size.1.max(1));
-            if let Ok(rgba) = render_composite_rgba(&spec, (w, h), 0.5) {
+            if let Ok(rgba) = render_composite_rgba_cpu(&spec, (w, h), 0.5) {
                 let _ = write_splash_bin_from_packed(
                     &splash.bin_path,
                     w,
@@ -2317,7 +2391,7 @@ fn spawn_layered_placeholder_cache_update(
                 );
                 return;
             }
-            if let Ok(decoded) = FrameInput::from_image_path(&preview, 8192) {
+            if let Ok(decoded) = FrameInput::from_image_path(&preview, w.max(h).max(2560)) {
                 write_splash_from_frame(&splash.bin_path, &decoded, splash.dst_size);
             }
         });
@@ -2407,6 +2481,21 @@ fn update_compat_blur(
     }
     let _ = atomic_write_text(legacy_file, &blurred_str);
     Ok(())
+}
+
+fn build_effective_transparent_apps(paths: &BgPickerPaths, configured: &[String]) -> Vec<String> {
+    let mut merged: Vec<String> = configured.to_vec();
+    let niri_cfg = paths
+        .config_dir
+        .parent()
+        .map(|base| base.join("niri/config.kdl"))
+        .unwrap_or_else(|| paths.home_dir.join(".config/niri/config.kdl"));
+    for app in detect_niri_transparent_apps(&niri_cfg) {
+        if !merged.iter().any(|m| m.eq_ignore_ascii_case(&app)) {
+            merged.push(app);
+        }
+    }
+    merged
 }
 
 fn read_visualizer_enabled_state(paths: &BgPickerPaths) -> Option<bool> {

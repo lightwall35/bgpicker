@@ -56,8 +56,16 @@ wheel_threshold = 40.0
 [video]
 # Supported: auto | cuda-first | cuda | vaapi | software (BGPICKER_VIDEO_HW env overrides)
 hw_accel = "auto"
-buffer_pool_size = 8
+buffer_pool_size = 4
 sw_threads = 0
+# Keep isolated video decoder worker alive for N seconds after switching to static wallpaper
+# before exiting to reclaim 100% of CUDA VRAM and FFmpeg heap (0 = exit immediately)
+worker_idle_exit_secs = 30
+# Pause video decoding and audio visualizer while an opaque active fullscreen window covers the desktop
+pause_on_fullscreen = true
+# Case-insensitive app_id substrings treated as translucent (never pause wallpaper even when fullscreen;
+# apps with blur/xray/opacity<1 in ~/.config/niri/config.kdl are also detected automatically)
+# transparent_apps = ["kitty", "alacritty", "foot", "wezterm", "ghostty", "konsole", "dolphin", "zen", "zen-browser"]
 
 [visualizer]
 # Built-in GPU audio spectrum across static, video, and layered wallpapers (foreground only)
@@ -65,7 +73,7 @@ enabled = true
 # Default 1-based layer depth for layered mode (1 = behind foreground layer 02; adjustable via `bgpickerctl visualizer up|down`)
 # after_layer = 1
 bars = 0
-framerate = 90
+framerate = 60
 channels = "mono"
 noise_reduction = 80
 autosens = true

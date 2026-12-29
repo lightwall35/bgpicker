@@ -221,6 +221,27 @@ impl FromStr for VideoHwAccelPref {
     }
 }
 
+/// Default list of commonly translucent Wayland `app_id` patterns that should never
+/// pause the wallpaper when fullscreen.
+pub fn default_transparent_apps() -> Vec<String> {
+    [
+        "kitty",
+        "alacritty",
+        "foot",
+        "wezterm",
+        "org.wezfurlong.wezterm",
+        "ghostty",
+        "com.mitchellh.ghostty",
+        "konsole",
+        "dolphin",
+        "zen",
+        "zen-browser",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
 /// Video decoder tuning under `[video]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -228,14 +249,24 @@ pub struct VideoSettings {
     pub hw_accel: VideoHwAccelPref,
     pub buffer_pool_size: u32,
     pub sw_threads: u32,
+    /// Seconds to keep the isolated video worker alive after switching to static wallpaper
+    /// before exiting to reclaim 100% of CUDA VRAM and FFmpeg heap (`0` = exit immediately).
+    pub worker_idle_exit_secs: u64,
+    /// Pause video decoding and audio visualizer while an opaque active fullscreen window covers the desktop.
+    pub pause_on_fullscreen: bool,
+    /// Case-insensitive `app_id` substrings treated as translucent (never pause wallpaper when fullscreen).
+    pub transparent_apps: Vec<String>,
 }
 
 impl Default for VideoSettings {
     fn default() -> Self {
         Self {
             hw_accel: VideoHwAccelPref::Auto,
-            buffer_pool_size: 8,
+            buffer_pool_size: 4,
             sw_threads: 0,
+            worker_idle_exit_secs: 30,
+            pause_on_fullscreen: true,
+            transparent_apps: default_transparent_apps(),
         }
     }
 }
@@ -244,6 +275,7 @@ impl VideoSettings {
     pub fn normalized(mut self) -> Self {
         self.buffer_pool_size = self.buffer_pool_size.clamp(3, 32);
         self.sw_threads = self.sw_threads.clamp(0, 32);
+        self.worker_idle_exit_secs = self.worker_idle_exit_secs.min(3600);
         self
     }
 }
@@ -293,7 +325,7 @@ impl Default for VisualizerSettings {
             enabled: true,
             after_layer: None,
             bars: 0,
-            framerate: 90,
+            framerate: 60,
             channels: "mono".to_string(),
             noise_reduction: 80,
             autosens: true,
@@ -1007,7 +1039,17 @@ pub fn check_toml_warnings(text: &str) -> Result<Vec<String>, ConfigError> {
                 "wheel_threshold",
             ],
         ),
-        ("video", &["hw_accel", "buffer_pool_size", "sw_threads"]),
+        (
+            "video",
+            &[
+                "hw_accel",
+                "buffer_pool_size",
+                "sw_threads",
+                "worker_idle_exit_secs",
+                "pause_on_fullscreen",
+                "transparent_apps",
+            ],
+        ),
         (
             "visualizer",
             &[

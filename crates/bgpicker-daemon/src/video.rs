@@ -6,13 +6,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bgpicker_core::{VideoHwAccelPref, VideoSettings};
-use bgpicker_gfx::FrameInput;
+use bgpicker_gfx::{FrameDataBuf, FrameInput};
 use bgpicker_video::{
     CpuPixelFormat, DecodedFrame, DecoderConfig, FrameConsumer, FrameData, HwAccelPreference,
     PlaybackState, SharedPlaybackClock, VideoPlayer,
 };
 
 use crate::renderer::RendererBackend;
+use crate::video_worker::VideoWorkerHub;
 
 /// Initial decoded video frame(s) returned once a stream is ready for presentation.
 pub struct VideoReadyFrame {
@@ -32,9 +33,13 @@ pub trait VideoBackend: Send + Sync {
     fn activate_stream(&self, stream_id: u64);
     fn stop(&self);
     fn set_overview_open(&self, open: bool);
+    fn set_paused(&self, _paused: bool) {}
     fn is_playing_path(&self, path: &Path) -> bool;
     fn update_settings(&self, _settings: VideoSettings) {}
     fn shutdown(&self);
+    fn worker_hub(&self) -> Option<Arc<VideoWorkerHub>> {
+        None
+    }
 }
 
 struct Consumers {
@@ -293,6 +298,12 @@ impl VideoBackend for RealVideoBackend {
         }
     }
 
+    fn set_paused(&self, paused: bool) {
+        if let Some(st) = self.inner.lock().expect("video backend mutex poisoned").as_ref() {
+            st.player.set_paused(paused);
+        }
+    }
+
     fn is_playing_path(&self, path: &Path) -> bool {
         let guard = self.inner.lock().expect("video backend mutex poisoned");
         let Some(st) = guard.as_ref() else {
@@ -383,8 +394,26 @@ fn run_pump_loop(
     }
 }
 
-/// Converts a CPU-resident [`DecodedFrame`] into a [`FrameInput`] suitable for `bgpicker-gfx`.
-pub fn decoded_to_frame_input(media_key: &str, frame: &DecodedFrame) -> Result<FrameInput, String> {
+/// Zero-copy [`AsRef<[u8]>`] wrapper around a pooled [`DecodedFrame`].
+/// Dropping the [`FrameInput`] returns the underlying buffer straight back to [`BufferPool`].
+struct ZeroCopyDecodedBytes(Arc<DecodedFrame>);
+
+impl AsRef<[u8]> for ZeroCopyDecodedBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        match &self.0.data {
+            FrameData::Cpu(cpu) => cpu.as_bytes(),
+            FrameData::DmaBuf(_) => &[],
+        }
+    }
+}
+
+/// Converts a CPU-resident [`DecodedFrame`] into a [`FrameInput`] suitable for `bgpicker-gfx`
+/// without copying or allocating pixel memory when plane alignment matches.
+pub fn decoded_to_frame_input(
+    media_key: &str,
+    frame: &Arc<DecodedFrame>,
+) -> Result<FrameInput, String> {
     let FrameData::Cpu(cpu) = &frame.data else {
         return Err("DMA-BUF frames require CPU upload when feeding FrameInput".into());
     };
@@ -395,7 +424,7 @@ pub fn decoded_to_frame_input(media_key: &str, frame: &DecodedFrame) -> Result<F
             let uv_stride = cpu.planes.get(1).map(|p| p.stride).unwrap_or(y_stride);
             let min_uv = cpu.width.div_ceil(2) * 2;
             if uv_stride >= min_uv {
-                let raw: Arc<[u8]> = Arc::from(cpu.as_bytes());
+                let raw = FrameDataBuf::new(ZeroCopyDecodedBytes(Arc::clone(frame)));
                 FrameInput::from_nv12(
                     media_key,
                     generation,
@@ -421,7 +450,6 @@ pub fn decoded_to_frame_input(media_key: &str, frame: &DecodedFrame) -> Result<F
                     let missing = (min_uv as usize).saturating_sub(row_end - row_start);
                     padded.resize(padded.len() + missing, 128);
                 }
-                let raw: Arc<[u8]> = Arc::from(padded.into_boxed_slice());
                 FrameInput::from_nv12(
                     media_key,
                     generation,
@@ -429,20 +457,20 @@ pub fn decoded_to_frame_input(media_key: &str, frame: &DecodedFrame) -> Result<F
                     cpu.height,
                     y_stride,
                     min_uv,
-                    raw,
+                    padded,
                 )
                 .map_err(|e| e.to_string())
             }
         }
         CpuPixelFormat::Rgba8 => {
             let stride = cpu.planes.first().map(|p| p.stride).unwrap_or(cpu.width * 4);
-            let raw: Arc<[u8]> = Arc::from(cpu.as_bytes());
+            let raw = FrameDataBuf::new(ZeroCopyDecodedBytes(Arc::clone(frame)));
             FrameInput::from_rgba(media_key, generation, cpu.width, cpu.height, Some(stride), raw)
                 .map_err(|e| e.to_string())
         }
         CpuPixelFormat::Bgra8 => {
             let stride = cpu.planes.first().map(|p| p.stride).unwrap_or(cpu.width * 4);
-            let raw: Arc<[u8]> = Arc::from(cpu.as_bytes());
+            let raw = FrameDataBuf::new(ZeroCopyDecodedBytes(Arc::clone(frame)));
             FrameInput::from_bgra(media_key, generation, cpu.width, cpu.height, Some(stride), raw)
                 .map_err(|e| e.to_string())
         }
@@ -471,23 +499,49 @@ struct LayeredVideoActive {
 pub struct LayeredVideoController {
     renderer: Arc<dyn RendererBackend>,
     settings: Mutex<VideoSettings>,
+    hub: Option<Arc<VideoWorkerHub>>,
     inner: Mutex<Option<LayeredVideoActive>>,
 }
 
 impl LayeredVideoController {
     pub fn new(renderer: Arc<dyn RendererBackend>, settings: VideoSettings) -> Self {
+        Self::new_with_hub(renderer, settings, None)
+    }
+
+    pub fn new_with_hub(
+        renderer: Arc<dyn RendererBackend>,
+        settings: VideoSettings,
+        hub: Option<Arc<VideoWorkerHub>>,
+    ) -> Self {
         Self {
             renderer,
             settings: Mutex::new(settings),
+            hub,
             inner: Mutex::new(None),
         }
     }
 
     pub fn update_settings(&self, settings: VideoSettings) {
-        *self.settings.lock().expect("layered video settings poisoned") = settings;
+        *self.settings.lock().expect("layered video settings poisoned") = settings.clone();
+        if let Some(ref hub) = self.hub {
+            hub.update_settings(settings);
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        if let Some(ref hub) = self.hub {
+            return hub.is_layered_active();
+        }
+        self.inner
+            .lock()
+            .expect("layered video mutex poisoned")
+            .is_some()
     }
 
     pub fn is_playing_scene(&self, scene_path: &Path) -> bool {
+        if let Some(ref hub) = self.hub {
+            return hub.is_playing_layered(scene_path);
+        }
         let guard = self.inner.lock().expect("layered video mutex poisoned");
         let Some(st) = guard.as_ref() else {
             return false;
@@ -530,6 +584,9 @@ impl LayeredVideoController {
         layers: &[(usize, PathBuf)],
         timeout: Duration,
     ) -> Result<Vec<(usize, FrameInput)>, String> {
+        if let Some(ref hub) = self.hub {
+            return hub.open_layered(scene_path, layers, timeout);
+        }
         self.stop();
         if layers.is_empty() {
             return Ok(Vec::new());
@@ -677,6 +734,10 @@ impl LayeredVideoController {
     }
 
     pub fn activate(&self) {
+        if let Some(ref hub) = self.hub {
+            hub.activate_layered();
+            return;
+        }
         if let Some(st) = self
             .inner
             .lock()
@@ -688,7 +749,31 @@ impl LayeredVideoController {
         }
     }
 
+    pub fn set_paused(&self, paused: bool) {
+        if let Some(ref hub) = self.hub {
+            hub.set_paused(paused);
+            return;
+        }
+        if let Some(st) = self
+            .inner
+            .lock()
+            .expect("layered video mutex poisoned")
+            .as_ref()
+        {
+            for player in &st.players {
+                player.set_paused(paused);
+            }
+            if !paused {
+                let _ = st.pump_tx.send(PumpSignal::Wake);
+            }
+        }
+    }
+
     pub fn stop(&self) {
+        if let Some(ref hub) = self.hub {
+            hub.stop_layered();
+            return;
+        }
         let taken = self
             .inner
             .lock()
@@ -703,6 +788,13 @@ impl LayeredVideoController {
             for player in st.players {
                 player.shutdown();
             }
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.stop();
+        if let Some(ref hub) = self.hub {
+            hub.terminate_worker();
         }
     }
 }
@@ -734,15 +826,59 @@ fn run_layered_pump_loop(
         }
 
         let mut batch = Vec::with_capacity(layers.len());
-        for lp in &mut layers {
+        let mut seen = vec![false; layers.len()];
+        for (idx, lp) in layers.iter_mut().enumerate() {
             if let Some(decoded) = lp.consumer.poll().filter(|f| f.stream_id == lp.stream_id) {
                 if let Ok(frame) = decoded_to_frame_input(&lp.media_key, &decoded) {
                     batch.push((lp.layer_index, frame));
+                    seen[idx] = true;
+                }
+            }
+        }
+        // Coalesce sibling layers arriving within a 2 ms cadence window so a 2-layer
+        // 24 fps scene triggers 24 composites/sec instead of 48.
+        if !batch.is_empty() && batch.len() < layers.len() {
+            let coalesce_deadline = Instant::now() + Duration::from_millis(2);
+            while batch.len() < layers.len() {
+                let remaining = coalesce_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match rx.recv_timeout(remaining) {
+                    Ok(PumpSignal::Shutdown) => {
+                        should_exit = true;
+                        break;
+                    }
+                    Ok(PumpSignal::Wake) => {
+                        while let Ok(more) = rx.try_recv() {
+                            if matches!(more, PumpSignal::Shutdown) {
+                                should_exit = true;
+                            }
+                        }
+                        for (idx, lp) in layers.iter_mut().enumerate() {
+                            if !seen[idx] {
+                                if let Some(decoded) =
+                                    lp.consumer.poll().filter(|f| f.stream_id == lp.stream_id)
+                                {
+                                    if let Ok(frame) =
+                                        decoded_to_frame_input(&lp.media_key, &decoded)
+                                    {
+                                        batch.push((lp.layer_index, frame));
+                                        seen[idx] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => break,
                 }
             }
         }
         if !batch.is_empty() {
             let _ = renderer.push_layered_video_frames(batch);
+        }
+        if should_exit {
+            break;
         }
     }
 }
