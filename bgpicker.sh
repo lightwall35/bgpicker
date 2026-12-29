@@ -283,6 +283,16 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
                 exit 1
             fi
             ;;
+        parallax-follow|follow)
+            if [[ $# -eq 1 ]]; then
+                exec "$CTL" parallax-follow
+            elif [[ $# -eq 2 && ( "$2" == status || "$2" == column || "$2" == mouse || "$2" == toggle ) ]]; then
+                exec "$CTL" parallax-follow "$2"
+            else
+                echo "Usage: $0 parallax-follow [status|column|mouse|toggle]" >&2
+                exit 1
+            fi
+            ;;
         startup-placeholder|placeholder)
             if [[ $# -eq 1 ]]; then
                 exec "$CTL" startup-placeholder

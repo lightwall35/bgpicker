@@ -740,6 +740,7 @@ fn protocol_ipc_roundtrip_over_unix_socket() {
                     video_mode: VideoMode::Normal,
                     current_video: None,
                     backdrop_parallax: true,
+                    parallax_follow: Default::default(),
                     startup_placeholder: true,
                     placeholder_cache: true,
                     visualizer_enabled: true,

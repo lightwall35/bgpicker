@@ -23,6 +23,8 @@ use smithay_client_toolkit::compositor::{
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
@@ -31,6 +33,8 @@ use smithay_client_toolkit::shell::wlr_layer::{
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::wl_output;
+use wayland_client::protocol::wl_pointer::WlPointer;
+use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_egl::WlEglSurface;
@@ -47,7 +51,7 @@ use crate::egl::EglContext;
 use crate::error::{GfxError, Result};
 use crate::frame::FrameInput;
 use crate::layer::{LayerPipeline, LayerRole};
-use crate::layered::{LayeredScene, LayeredSceneSpec, WallpaperTransitionTargets};
+use crate::layered::{LayeredProgram, LayeredScene, LayeredSceneSpec, WallpaperTransitionTargets};
 use crate::math::{KawaseSettings, ParallaxSettings, TransitionEffect, TransitionSpec, ease_transition_bezier};
 use crate::shaders::ShaderPrograms;
 use crate::splash::{ActiveSplash, StartupSplashSpec};
@@ -82,6 +86,17 @@ impl LayerTargets {
 pub struct FrameModeTargets {
     pub wallpaper_parallax: Option<bool>,
     pub backdrop_parallax: Option<bool>,
+}
+
+/// Optional callback invoked when `wl_pointer` hovers over a wallpaper surface,
+/// delivering exact normalized horizontal position `x_norm ∈ [0.0, 1.0]` for drift-free calibration.
+#[derive(Clone)]
+pub struct PointerCalibrationCb(pub Arc<dyn Fn(f32) + Send + Sync>);
+
+impl std::fmt::Debug for PointerCalibrationCb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PointerCalibrationCb(..)")
+    }
 }
 
 /// Commands accepted by a running [`WaylandRenderer`] via [`RendererHandle`].
@@ -138,6 +153,7 @@ pub enum RenderCommand {
     },
     SetBackdropEnabled(bool),
     SetOverviewOpen(bool),
+    SetPointerCallback(Option<PointerCalibrationCb>),
     UpdateSettings {
         parallax: ParallaxSettings,
         kawase: KawaseSettings,
@@ -603,11 +619,15 @@ struct WaylandApp {
     compositor_state: CompositorState,
     layer_shell: LayerShell,
     output_state: OutputState,
+    seat_state: SeatState,
+    pointer: Option<WlPointer>,
+    pointer_callback: Option<PointerCalibrationCb>,
     viewporter: Option<WpViewporter>,
     fractional_scale_mgr: Option<WpFractionalScaleManagerV1>,
 
     outputs: Vec<OutputSurfaceSet>,
     programs: ShaderPrograms,
+    layered_program: Option<LayeredProgram>,
     visualizer: Option<VisualizerPass>,
     visualizer_style: VisualizerStyle,
     visualizer_bars: Option<Arc<[u16]>>,
@@ -847,13 +867,14 @@ impl WaylandApp {
             .unwrap_or(2560);
         let layered_tex_cap = ((max_out_dim as f32 * 1.35).ceil() as u32).clamp(2560, 4096);
         let gl = &self.egl.gl;
-        let scene = LayeredScene::load_with_frames_bounded(
+        let scene = LayeredScene::load_with_frames_and_program(
             gl,
             self.egl.is_gles,
             spec,
             initial_video_frames,
             self.egl.bgra_ext_supported,
             Some(layered_tex_cap),
+            self.layered_program.as_ref(),
         )?;
         let started = Instant::now();
         let timing = TransitionTiming::new(transition_spec, started);
@@ -1456,6 +1477,9 @@ impl WaylandApp {
                     }
                 }
             }
+            RenderCommand::SetPointerCallback(cb) => {
+                self.pointer_callback = cb;
+            }
             RenderCommand::UpdateSettings { parallax, kawase } => {
                 self.active.parallax = parallax.clamped();
                 self.active.kawase = kawase;
@@ -1566,20 +1590,35 @@ impl WaylandApp {
                     b.clear_captured_transition(&self.egl.gl);
                     b.pipeline.mark_dirty();
                 }
-                render_slot(
-                    &self.egl,
-                    &self.programs,
-                    &self.compositor_state,
-                    qh,
-                    b,
-                    self.layered.as_ref().filter(|_| b.layered),
-                    None,
-                    None,
-                    dt_s,
-                    zoom,
-                    kawase,
-                    now,
-                );
+                let fg_transitioning = self
+                    .layered
+                    .as_ref()
+                    .is_some_and(|l| l.transition.is_some())
+                    || out.wallpaper.captured_transition.is_some()
+                    || out.wallpaper.pipeline.is_transition_active();
+                if !self.active.overview_open
+                    && fg_transitioning
+                    && b.media_committed_serial > 0
+                {
+                    // Defer invisible backdrop Dual-Kawase blur while overview is closed and a
+                    // foreground transition is running so Frame 0 never stalls the visualizer.
+                    b.needs_overview_sync = true;
+                } else {
+                    render_slot(
+                        &self.egl,
+                        &self.programs,
+                        &self.compositor_state,
+                        qh,
+                        b,
+                        self.layered.as_ref().filter(|_| b.layered),
+                        None,
+                        None,
+                        dt_s,
+                        zoom,
+                        kawase,
+                        now,
+                    );
+                }
             }
         }
         if self.outgoing_layered_for_flat.is_some()
@@ -1987,6 +2026,9 @@ impl Drop for WaylandApp {
         if let Some((older, _)) = self.outgoing_layered_for_flat.take() {
             older.destroy(&self.egl.gl);
         }
+        if let Some(lp) = self.layered_program.take() {
+            lp.destroy(&self.egl.gl);
+        }
         if let Some(vis) = self.visualizer.take() {
             vis.destroy(&self.egl.gl);
         }
@@ -2153,11 +2195,82 @@ impl LayerShellHandler for WaylandApp {
     }
 }
 
+impl SeatHandler for WaylandApp {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: WlSeat) {}
+
+    fn new_capability(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer
+            && self.pointer.is_none()
+            && let Ok(ptr) = self.seat_state.get_pointer(qh, &seat)
+        {
+            self.pointer = Some(ptr);
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _seat: WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer
+            && let Some(ptr) = self.pointer.take()
+        {
+            ptr.release();
+        }
+    }
+
+    fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: WlSeat) {}
+}
+
+impl PointerHandler for WaylandApp {
+    fn pointer_frame(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _pointer: &WlPointer,
+        events: &[PointerEvent],
+    ) {
+        let Some(ref cb) = self.pointer_callback else {
+            return;
+        };
+        for event in events {
+            match event.kind {
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    if let Some(out) = self
+                        .outputs
+                        .iter()
+                        .find(|o| o.wallpaper.layer.wl_surface() == &event.surface)
+                    {
+                        let w = out.wallpaper.logical_width;
+                        if w > 0 {
+                            let x_norm = (event.position.0 as f32 / w as f32).clamp(0.0, 1.0);
+                            (cb.0)(x_norm);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 impl ProvidesRegistryState for WaylandApp {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry_state
     }
-    registry_handlers![OutputState];
+    registry_handlers![OutputState, SeatState];
 }
 
 impl Dispatch<WpViewporter, ()> for WaylandApp {
@@ -2278,6 +2391,7 @@ impl WaylandRenderer {
         let layer_shell = LayerShell::bind(&globals, &qh)
             .map_err(|e| GfxError::WaylandGlobal(format!("zwlr_layer_shell_v1: {e}")))?;
         let output_state = OutputState::new(&globals, &qh);
+        let seat_state = SeatState::new(&globals, &qh);
         let viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok();
         let fractional_scale_mgr = globals
             .bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, ())
@@ -2294,11 +2408,23 @@ impl WaylandRenderer {
             trace_startup("shaders_start", "");
         }
         let programs = ShaderPrograms::compile(&egl.gl, egl.is_gles)?;
+        let layered_program = LayeredProgram::compile(&egl.gl, egl.is_gles).ok();
         let standalone_layered = layered.is_some();
         let layered = match layered {
-            Some((spec, output)) => match LayeredScene::load(&egl.gl, egl.is_gles, spec) {
+            Some((spec, output)) => match LayeredScene::load_with_frames_and_program(
+                &egl.gl,
+                egl.is_gles,
+                spec,
+                &[],
+                egl.bgra_ext_supported,
+                None,
+                layered_program.as_ref(),
+            ) {
                 Ok(scene) => Some(LayeredWallpaper { scene, output, transition: None }),
                 Err(err) => {
+                    if let Some(lp) = layered_program {
+                        lp.destroy(&egl.gl);
+                    }
                     programs.destroy(&egl.gl);
                     return Err(err);
                 }
@@ -2325,10 +2451,14 @@ impl WaylandRenderer {
             compositor_state,
             layer_shell,
             output_state,
+            seat_state,
+            pointer: None,
+            pointer_callback: None,
             viewporter,
             fractional_scale_mgr,
             outputs: Vec::new(),
             programs,
+            layered_program,
             visualizer: None,
             visualizer_style: VisualizerStyle::default(),
             visualizer_bars: None,

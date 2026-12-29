@@ -359,6 +359,7 @@ impl LayeredSceneSpec {
     }
 }
 
+#[derive(Clone)]
 struct Uniforms {
     rect: Option<glow::UniformLocation>,
     viewport: Option<glow::UniformLocation>,
@@ -370,55 +371,17 @@ struct Uniforms {
     uv_layer: Option<glow::UniformLocation>,
 }
 
-struct LayeredSlot {
-    slot: TextureSlot,
-    travel: f32,
-    alpha: LayerAlphaMode,
-}
-
-/// The textures and shader belong to the renderer's GL context and are shared
-/// across all outputs. Each output supplies its own animated progress.
-pub(crate) struct LayeredScene {
-    fit: LayeredFit,
-    size: (u32, u32),
-    layers: Vec<LayeredSlot>,
-    max_travel: f32,
+/// Reusable compiled GL program + VAO + uniform handles for `LayeredScene`,
+/// compiled once at renderer startup to avoid shader-link stalls on wallpaper switches.
+#[derive(Clone)]
+pub(crate) struct LayeredProgram {
     program: glow::Program,
     vao: glow::VertexArray,
     uniforms: Uniforms,
 }
 
-impl LayeredScene {
-    pub(crate) fn load(gl: &glow::Context, is_gles: bool, spec: &LayeredSceneSpec) -> Result<Self> {
-        Self::load_with_frames(gl, is_gles, spec, &[], false)
-    }
-
-    pub(crate) fn load_with_frames(
-        gl: &glow::Context,
-        is_gles: bool,
-        spec: &LayeredSceneSpec,
-        initial_video_frames: &[(usize, FrameInput)],
-        bgra_ext_supported: bool,
-    ) -> Result<Self> {
-        Self::load_with_frames_bounded(
-            gl,
-            is_gles,
-            spec,
-            initial_video_frames,
-            bgra_ext_supported,
-            None,
-        )
-    }
-
-    pub(crate) fn load_with_frames_bounded(
-        gl: &glow::Context,
-        is_gles: bool,
-        spec: &LayeredSceneSpec,
-        initial_video_frames: &[(usize, FrameInput)],
-        bgra_ext_supported: bool,
-        max_dim_override: Option<u32>,
-    ) -> Result<Self> {
-        spec.validate()?;
+impl LayeredProgram {
+    pub(crate) fn compile(gl: &glow::Context, is_gles: bool) -> Result<Self> {
         let header = if is_gles {
             "#version 300 es\nprecision highp float;\nprecision highp int;\n"
         } else {
@@ -454,6 +417,219 @@ impl LayeredScene {
                 uv_layer: gl.get_uniform_location(program, "u_uvLayer"),
             }
         };
+        Ok(Self {
+            program,
+            vao,
+            uniforms,
+        })
+    }
+
+    pub(crate) fn destroy(self, gl: &glow::Context) {
+        unsafe {
+            gl.delete_program(self.program);
+            gl.delete_vertex_array(self.vao);
+        }
+    }
+}
+
+struct DecodedStaticLayer {
+    idx: usize,
+    logical_size: (u32, u32),
+    frame: FrameInput,
+}
+
+/// Decodes, validates, premultiplies alpha, and downscales all static image layers of a
+/// [`LayeredSceneSpec`] in parallel off the GL render thread so switching to a layered
+/// wallpaper never stalls live audio visualizer or video rendering.
+pub fn decode_static_layers_bounded(
+    spec: &LayeredSceneSpec,
+    max_dim: u32,
+) -> Result<Vec<(usize, FrameInput)>> {
+    spec.validate()?;
+    let max_texture = max_dim.clamp(256, 8192);
+    let static_indices: Vec<usize> = spec
+        .images
+        .iter()
+        .enumerate()
+        .filter(|(_, img)| !img.is_video)
+        .map(|(i, _)| i)
+        .collect();
+    if static_indices.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let decoded_results: Vec<Result<DecodedStaticLayer>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = static_indices
+            .iter()
+            .map(|&idx| {
+                let layer = &spec.images[idx];
+                scope.spawn(move || decode_one_static_layer(idx, layer, max_texture))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(GfxError::InvalidFrame("layer decode thread panicked".into())))
+            })
+            .collect()
+    });
+
+    let mut expected_canvas: Option<(u32, u32)> = None;
+    let mut frames = Vec::with_capacity(decoded_results.len());
+    for res in decoded_results {
+        let DecodedStaticLayer {
+            idx,
+            logical_size,
+            frame,
+        } = res?;
+        if let Some(expected) = expected_canvas {
+            if logical_size != expected {
+                return Err(GfxError::InvalidFrame(format!(
+                    "'{}' is {}x{}, expected {}x{} (the same canvas as the background)",
+                    spec.images[idx].path.display(),
+                    logical_size.0,
+                    logical_size.1,
+                    expected.0,
+                    expected.1
+                )));
+            }
+        } else {
+            expected_canvas = Some(logical_size);
+        }
+        frames.push((idx, frame));
+    }
+    Ok(frames)
+}
+
+fn decode_one_static_layer(
+    idx: usize,
+    image: &LayeredImage,
+    max_texture: u32,
+) -> Result<DecodedStaticLayer> {
+    let path = &image.path;
+    let mut pixels = image::open(path)
+        .map_err(|err| GfxError::ImageDecode {
+            path: path.display().to_string(),
+            detail: err.to_string(),
+        })?
+        .into_rgba8();
+    let raw_size = pixels.dimensions();
+    let logical_size = LayeredScene::logical_size_for(raw_size.0, raw_size.1, image.alpha);
+    if idx == 0 {
+        if image.alpha == LayerAlphaMode::None && pixels.pixels().any(|pixel| pixel.0[3] != 255) {
+            return Err(GfxError::InvalidFrame(format!(
+                "background '{}' must be opaque",
+                path.display()
+            )));
+        }
+    } else if image.alpha == LayerAlphaMode::None {
+        for pixel in pixels.pixels_mut() {
+            let alpha = u16::from(pixel.0[3]);
+            for channel in &mut pixel.0[..3] {
+                *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+            }
+        }
+    }
+    if raw_size.0.max(raw_size.1) > max_texture {
+        let scale = f64::from(max_texture) / f64::from(raw_size.0.max(raw_size.1));
+        let scaled = |n| (f64::from(n) * scale).round().max(1.0) as u32;
+        pixels = imageops::resize(
+            &pixels,
+            scaled(raw_size.0),
+            scaled(raw_size.1),
+            imageops::FilterType::Triangle,
+        );
+    }
+    let frame = FrameInput::from_rgba(
+        path.display().to_string(),
+        0,
+        pixels.width(),
+        pixels.height(),
+        None,
+        pixels.into_raw(),
+    )?;
+    Ok(DecodedStaticLayer {
+        idx,
+        logical_size,
+        frame,
+    })
+}
+
+struct LayeredSlot {
+    slot: TextureSlot,
+    travel: f32,
+    alpha: LayerAlphaMode,
+}
+
+/// The textures and shader belong to the renderer's GL context and are shared
+/// across all outputs. Each output supplies its own animated progress.
+pub(crate) struct LayeredScene {
+    fit: LayeredFit,
+    size: (u32, u32),
+    layers: Vec<LayeredSlot>,
+    max_travel: f32,
+    program: glow::Program,
+    vao: glow::VertexArray,
+    uniforms: Uniforms,
+    owns_program: bool,
+}
+
+impl LayeredScene {
+    pub(crate) fn load(gl: &glow::Context, is_gles: bool, spec: &LayeredSceneSpec) -> Result<Self> {
+        Self::load_with_frames(gl, is_gles, spec, &[], false)
+    }
+
+    pub(crate) fn load_with_frames(
+        gl: &glow::Context,
+        is_gles: bool,
+        spec: &LayeredSceneSpec,
+        initial_video_frames: &[(usize, FrameInput)],
+        bgra_ext_supported: bool,
+    ) -> Result<Self> {
+        Self::load_with_frames_bounded(
+            gl,
+            is_gles,
+            spec,
+            initial_video_frames,
+            bgra_ext_supported,
+            None,
+        )
+    }
+
+    pub(crate) fn load_with_frames_bounded(
+        gl: &glow::Context,
+        is_gles: bool,
+        spec: &LayeredSceneSpec,
+        initial_video_frames: &[(usize, FrameInput)],
+        bgra_ext_supported: bool,
+        max_dim_override: Option<u32>,
+    ) -> Result<Self> {
+        Self::load_with_frames_and_program(
+            gl,
+            is_gles,
+            spec,
+            initial_video_frames,
+            bgra_ext_supported,
+            max_dim_override,
+            None,
+        )
+    }
+
+    pub(crate) fn load_with_frames_and_program(
+        gl: &glow::Context,
+        is_gles: bool,
+        spec: &LayeredSceneSpec,
+        initial_frames: &[(usize, FrameInput)],
+        bgra_ext_supported: bool,
+        max_dim_override: Option<u32>,
+        shared_program: Option<&LayeredProgram>,
+    ) -> Result<Self> {
+        spec.validate()?;
+        let (compiled, owns_program) = match shared_program {
+            Some(existing) => (existing.clone(), false),
+            None => (LayeredProgram::compile(gl, is_gles)?, true),
+        };
         let hw_max = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) }.clamp(1, 8192) as u32;
         let max_texture = match max_dim_override {
             Some(cap) => cap.clamp(256, hw_max),
@@ -464,12 +640,13 @@ impl LayeredScene {
             size: (0, 0),
             layers: Vec::with_capacity(spec.images.len()),
             max_travel: 0.0,
-            program,
-            vao,
-            uniforms,
+            program: compiled.program,
+            vao: compiled.vao,
+            uniforms: compiled.uniforms,
+            owns_program,
         };
         for (idx, image) in spec.images.iter().enumerate() {
-            let init_frame = initial_video_frames
+            let init_frame = initial_frames
                 .iter()
                 .find(|(i, _)| *i == idx)
                 .map(|(_, f)| f);
@@ -499,10 +676,24 @@ impl LayeredScene {
         max_texture: u32,
         bgra_ext_supported: bool,
     ) -> Result<()> {
-        if image.is_video {
+        if image.is_video || initial_frame.is_some() {
             let mut slot = TextureSlot::new();
             if let Some(frame) = initial_frame {
-                slot.upload(gl, frame, bgra_ext_supported)?;
+                let result = slot.upload(gl, frame, bgra_ext_supported).and_then(|_| {
+                    let error = unsafe { gl.get_error() };
+                    if error == glow::NO_ERROR {
+                        Ok(())
+                    } else {
+                        Err(GfxError::Gl {
+                            context: "layered predecoded texture upload",
+                            detail: format!("'{}': 0x{error:x}", image.path.display()),
+                        })
+                    }
+                });
+                if let Err(err) = result {
+                    slot.release(gl);
+                    return Err(err);
+                }
                 let logical = Self::logical_size_for(frame.width, frame.height, image.alpha);
                 if self.size == (0, 0) || self.layers.is_empty() {
                     self.size = logical;
@@ -755,9 +946,11 @@ impl LayeredScene {
         for entry in &mut self.layers {
             entry.slot.release(gl);
         }
-        unsafe {
-            gl.delete_program(self.program);
-            gl.delete_vertex_array(self.vao);
+        if self.owns_program {
+            unsafe {
+                gl.delete_program(self.program);
+                gl.delete_vertex_array(self.vao);
+            }
         }
     }
 }

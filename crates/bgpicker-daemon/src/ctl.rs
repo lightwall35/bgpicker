@@ -21,8 +21,8 @@ use bgpicker_core::config::TransitionType;
 use bgpicker_core::paths::{atomic_write_text, BgPickerPaths, EngineKind, PersistedState};
 use bgpicker_core::protocol::{
     BackdropAction, BackdropOverride, ClearCacheReport, DaemonStatus, EngineAction, IpcClient,
-    ModeAction, PickerCommand, PickerIpcClient, ProtocolError, Request, ResponseData,
-    VideoModeAction, VisualizerAction,
+    ModeAction, ParallaxFollowAction, PickerCommand, PickerIpcClient, ProtocolError, Request,
+    ResponseData, VideoModeAction, VisualizerAction,
 };
 use bgpicker_core::splash::write_startup_trace;
 use bgpicker_gfx::{FrameInput, PixelFormat};
@@ -102,6 +102,9 @@ pub enum CtlCommand {
     },
     BackdropParallax {
         action: Option<BackdropAction>,
+    },
+    ParallaxFollow {
+        action: Option<ParallaxFollowAction>,
     },
     StartupPlaceholder {
         action: Option<BackdropAction>,
@@ -313,6 +316,27 @@ where
         "mode" => parse_mode_cmd(rest)?,
         "backdrop-parallax" => parse_on_off_toggle(rest, "backdrop-parallax")
             .map(|action| CtlCommand::BackdropParallax { action })?,
+        "parallax-follow" | "follow" => match rest {
+            [] => CtlCommand::ParallaxFollow { action: None },
+            [arg] => match arg.as_str() {
+                "status" => CtlCommand::ParallaxFollow { action: None },
+                "column" | "columns" | "niri" => CtlCommand::ParallaxFollow {
+                    action: Some(ParallaxFollowAction::Column),
+                },
+                "mouse" | "pointer" | "cursor" => CtlCommand::ParallaxFollow {
+                    action: Some(ParallaxFollowAction::Mouse),
+                },
+                "toggle" => CtlCommand::ParallaxFollow {
+                    action: Some(ParallaxFollowAction::Toggle),
+                },
+                other => {
+                    return Err(format!(
+                        "invalid parallax-follow value '{other}' (expected status|column|mouse|toggle)"
+                    ))
+                }
+            },
+            _ => return Err("usage: bgpickerctl parallax-follow [status|column|mouse|toggle]".into()),
+        },
         "startup-placeholder" | "placeholder" => parse_on_off_toggle(rest, "startup-placeholder")
             .map(|action| CtlCommand::StartupPlaceholder { action })?,
         "placeholder-cache" => parse_on_off_toggle(rest, "placeholder-cache")
@@ -812,6 +836,7 @@ Commands:
   restore
   mode [normal|parallax|toggle] [--keep-backdrop | --backdrop <on|off|keep>]
   backdrop-parallax [on|off|toggle]
+  parallax-follow [status|column|mouse|toggle]
   startup-placeholder [on|off|toggle]
   placeholder-cache [on|off|toggle]
   apply-video [normal|parallax|toggle] [path] [--keep-backdrop | --backdrop <on|off|keep>]
@@ -1073,6 +1098,23 @@ pub fn execute(global: CtlGlobalOpts, cmd: CtlCommand) -> Result<Option<String>,
                 Some(action) => {
                     call_checked(&client, &Request::BackdropParallax { action })?;
                     Ok(None)
+                }
+            }
+        }
+        CtlCommand::ParallaxFollow { action } => {
+            ensure_daemon_live(&client, &paths, &project_dir, false)?;
+            match action {
+                None => {
+                    let st = fetch_status(&client)?;
+                    Ok(Some(st.parallax_follow.as_str().into()))
+                }
+                Some(action) => {
+                    let resp = call_checked(&client, &Request::ParallaxFollow { action })?;
+                    if let Some(ResponseData::Message(msg)) = resp.data {
+                        Ok(Some(msg))
+                    } else {
+                        Ok(None)
+                    }
                 }
             }
         }
@@ -1438,7 +1480,7 @@ fn format_human_status(st: &DaemonStatus) -> String {
         ),
     };
     format!(
-        "engine: {}\nmode: {}\nwallpaper: {}\nlayered: {}\nvisualizer: {}\nvideo_mode: {}\nvideo: {}\nbackdrop_parallax: {}\nstartup_placeholder: {}\nplaceholder_cache: {}\ntransition: {}\nniri_connected: {}\noverview_open: {}\nfocused_output: {}\nbusy: {}\noutputs: {}",
+        "engine: {}\nmode: {}\nwallpaper: {}\nlayered: {}\nvisualizer: {}\nvideo_mode: {}\nvideo: {}\nbackdrop_parallax: {}\nparallax_follow: {}\nstartup_placeholder: {}\nplaceholder_cache: {}\ntransition: {}\nniri_connected: {}\noverview_open: {}\nfocused_output: {}\nbusy: {}\noutputs: {}",
         st.engine.as_str(),
         st.mode.as_str(),
         wp,
@@ -1447,6 +1489,7 @@ fn format_human_status(st: &DaemonStatus) -> String {
         st.video_mode.as_str(),
         vid,
         if st.backdrop_parallax { "on" } else { "off" },
+        st.parallax_follow.as_str(),
         if st.startup_placeholder { "on" } else { "off" },
         if st.placeholder_cache { "on" } else { "off" },
         st.transition.transition_type.as_str(),

@@ -2,7 +2,7 @@
 
 use crate::catalog::CatalogBundle;
 use crate::config::{ParallaxSettings, ResolvedTransition, TransitionSettings, TransitionType};
-use crate::paths::{EngineKind, VideoMode, WallpaperMode};
+use crate::paths::{EngineKind, ParallaxFollow, VideoMode, WallpaperMode};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -56,6 +56,15 @@ pub enum EngineAction {
 pub enum BackdropAction {
     On,
     Off,
+    Toggle,
+}
+
+/// Requested parallax tracking source change (`column` vs experimental `mouse`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ParallaxFollowAction {
+    Column,
+    Mouse,
     Toggle,
 }
 
@@ -163,6 +172,9 @@ pub enum Request {
     BackdropParallax {
         action: BackdropAction,
     },
+    ParallaxFollow {
+        action: ParallaxFollowAction,
+    },
     StartupPlaceholder {
         action: BackdropAction,
     },
@@ -237,6 +249,8 @@ pub struct DaemonStatus {
     pub video_mode: VideoMode,
     pub current_video: Option<PathBuf>,
     pub backdrop_parallax: bool,
+    #[serde(default)]
+    pub parallax_follow: ParallaxFollow,
     #[serde(default = "default_true")]
     pub startup_placeholder: bool,
     #[serde(default = "default_true")]

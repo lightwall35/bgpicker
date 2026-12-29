@@ -18,12 +18,13 @@ use bgpicker_core::catalog::{
 use bgpicker_core::config::BgPickerConfig;
 use bgpicker_core::niri::NiriState;
 use bgpicker_core::paths::{
-    atomic_write_text, BackdropParallax, BgPickerPaths, EngineKind, PersistedState, VideoMode,
-    WallpaperMode,
+    atomic_write_text, BackdropParallax, BgPickerPaths, EngineKind, ParallaxFollow, PersistedState,
+    VideoMode, WallpaperMode,
 };
 use bgpicker_core::protocol::{
     BackdropAction, BackdropOverride, ClearCacheReport, DaemonStatus, EngineAction, ModeAction,
-    OutputStatus, Request, Response, ResponseData, VideoModeAction, VisualizerAction,
+    OutputStatus, ParallaxFollowAction, Request, Response, ResponseData, VideoModeAction,
+    VisualizerAction,
 };
 use bgpicker_core::{
     detect_niri_transparent_apps, effective_transition_type, extract_matugen_palette,
@@ -34,7 +35,8 @@ use bgpicker_core::{
 };
 pub use bgpicker_core::list_videos_sorted;
 use bgpicker_gfx::layered::{
-    render_composite_rgba_cpu, LayeredSceneSpec, SceneVisualizerOverride,
+    decode_static_layers_bounded, render_composite_rgba_cpu, LayeredSceneSpec,
+    SceneVisualizerOverride,
 };
 use bgpicker_gfx::{
     FrameInput, FrameModeTargets, LayerTargets, PixelFormat, TransitionSpec, VisualizerOrientation,
@@ -42,6 +44,7 @@ use bgpicker_gfx::{
 };
 
 use crate::layered::{self, Scene};
+use crate::mouse::{MouseParallaxTracker, MouseTrackerConfig};
 use crate::renderer::{to_gfx_kawase, to_gfx_parallax, to_gfx_transition, RendererBackend};
 use crate::video::{LayeredVideoController, VideoBackend};
 use crate::visualizer::{CavaStreamConfig, VisualizerFeeder};
@@ -57,6 +60,7 @@ pub struct SharedStatusSnapshot {
     pub video_mode: VideoMode,
     pub current_video: Option<PathBuf>,
     pub backdrop_parallax: bool,
+    pub parallax_follow: ParallaxFollow,
     pub startup_placeholder: bool,
     pub placeholder_cache: bool,
     pub visualizer_enabled: bool,
@@ -214,6 +218,7 @@ impl DaemonActorHandle {
             video_mode: snap.video_mode,
             current_video: snap.current_video,
             backdrop_parallax: snap.backdrop_parallax,
+            parallax_follow: snap.parallax_follow,
             startup_placeholder: snap.startup_placeholder,
             placeholder_cache: snap.placeholder_cache,
             visualizer_enabled: snap.visualizer_enabled,
@@ -257,6 +262,9 @@ impl DaemonActor {
         let visualizer_enabled = read_visualizer_enabled_state(&paths)
             .unwrap_or(global_config.visualizer.enabled);
         let visualizer_scene_palette = read_visualizer_scene_palette_state(&paths).unwrap_or(true);
+        let parallax_follow = read_parallax_follow_state(&paths)
+            .or(global_config.mouse_parallax.follow)
+            .unwrap_or(ParallaxFollow::Column);
         let init_palette_label = Some(
             if visualizer_scene_palette {
                 "scene"
@@ -275,6 +283,7 @@ impl DaemonActor {
             video_mode: persisted.video_mode,
             current_video: persisted.video_wallpaper.clone(),
             backdrop_parallax: persisted.backdrop_parallax.is_on(),
+            parallax_follow,
             startup_placeholder: persisted.startup_placeholder,
             placeholder_cache: persisted.placeholder_cache,
             visualizer_enabled,
@@ -311,6 +320,13 @@ impl DaemonActor {
         };
 
         let visualizer = VisualizerFeeder::new(Arc::clone(&renderer));
+        let mouse_tracker = MouseParallaxTracker::new(
+            Arc::clone(&renderer),
+            MouseTrackerConfig {
+                sensitivity: global_config.mouse_parallax.sensitivity,
+                smooth_ms: global_config.mouse_parallax.smooth_ms,
+            },
+        );
         let layered_video = LayeredVideoController::new_with_hub(
             Arc::clone(&renderer),
             global_config.video.clone(),
@@ -326,6 +342,8 @@ impl DaemonActor {
             video,
             layered_video,
             visualizer,
+            mouse_tracker,
+            parallax_follow,
             visualizer_enabled,
             visualizer_scene_palette,
             visualizer_layer_override: None,
@@ -352,6 +370,7 @@ impl DaemonActor {
 
         // Sync initial settings & surface modes before any frame arrives.
         runner.sync_renderer_initial_modes();
+        runner.sync_mouse_tracker();
 
         let thread = thread::Builder::new()
             .name("bgpicker-actor".into())
@@ -393,6 +412,8 @@ struct ActorRunner {
     video: Arc<dyn VideoBackend>,
     layered_video: LayeredVideoController,
     visualizer: VisualizerFeeder,
+    mouse_tracker: MouseParallaxTracker,
+    parallax_follow: ParallaxFollow,
     visualizer_enabled: bool,
     visualizer_scene_palette: bool,
     visualizer_layer_override: Option<usize>,
@@ -474,6 +495,7 @@ impl ActorRunner {
                 video_mode: self.state.video_mode,
                 current_video: self.state.video_wallpaper.clone(),
                 backdrop_parallax: self.state.backdrop_parallax.is_on(),
+                parallax_follow: self.parallax_follow,
                 startup_placeholder: self.state.startup_placeholder,
                 placeholder_cache: self.state.placeholder_cache,
                 visualizer_enabled: self.visualizer_enabled,
@@ -495,6 +517,7 @@ impl ActorRunner {
         while let Ok(msg) = rx.recv() {
             match msg {
                 ActorMsg::Shutdown => {
+                    self.mouse_tracker.stop();
                     self.visualizer.stop();
                     break;
                 }
@@ -554,6 +577,10 @@ impl ActorRunner {
         }
 
         self.sync_occlusion_pause();
+
+        if self.parallax_follow == ParallaxFollow::Mouse {
+            return;
+        }
 
         let mut output_names: Vec<String> = self
             .renderer
@@ -619,6 +646,7 @@ impl ActorRunner {
                 Err(e) => Response::err(e),
             },
             Request::Stop => {
+                self.mouse_tracker.stop();
                 self.video.stop();
                 self.layered_video.stop();
                 Response::ok_empty()
@@ -667,6 +695,12 @@ impl ActorRunner {
             Request::BackdropParallax { action } => match self.cmd_backdrop_parallax(action) {
                 Ok(()) => Response::ok(ResponseData::Message(
                     self.state.backdrop_parallax.as_str().into(),
+                )),
+                Err(e) => Response::err(e),
+            },
+            Request::ParallaxFollow { action } => match self.cmd_parallax_follow(action) {
+                Ok(()) => Response::ok(ResponseData::Message(
+                    self.parallax_follow.as_str().into(),
                 )),
                 Err(e) => Response::err(e),
             },
@@ -753,8 +787,18 @@ impl ActorRunner {
         }
         self.transparent_apps =
             build_effective_transparent_apps(&self.paths, &next.video.transparent_apps);
+        self.mouse_tracker.update_config(MouseTrackerConfig {
+            sensitivity: next.mouse_parallax.sensitivity,
+            smooth_ms: next.mouse_parallax.smooth_ms,
+        });
+        if !self.paths.parallax_follow_file().exists() {
+            if let Some(cfg_follow) = next.mouse_parallax.follow {
+                self.parallax_follow = cfg_follow;
+            }
+        }
         self.global_config = next;
         self.config = next_cfg;
+        self.sync_mouse_tracker();
         self.sync_occlusion_pause();
         self.sync_visualizer();
         Ok(())
@@ -1582,7 +1626,49 @@ impl ActorRunner {
             self.video.set_paused(occluded);
             self.layered_video.set_paused(occluded);
             self.visualizer.set_paused(occluded);
+            self.mouse_tracker.set_paused(occluded);
         }
+    }
+
+    fn sync_mouse_tracker(&mut self) {
+        if self.parallax_follow == ParallaxFollow::Mouse && self.state.engine != EngineKind::Simple
+        {
+            self.mouse_tracker.ensure_running();
+            self.mouse_tracker.set_paused(self.fullscreen_paused);
+        } else {
+            self.mouse_tracker.stop();
+        }
+    }
+
+    fn cmd_parallax_follow(&mut self, action: ParallaxFollowAction) -> Result<(), String> {
+        let next = match action {
+            ParallaxFollowAction::Column => ParallaxFollow::Column,
+            ParallaxFollowAction::Mouse => ParallaxFollow::Mouse,
+            ParallaxFollowAction::Toggle => self.parallax_follow.toggled(),
+        };
+        atomic_write_text(&self.paths.parallax_follow_file(), next.as_str())
+            .map_err(|e| e.to_string())?;
+        self.parallax_follow = next;
+        self.sync_mouse_tracker();
+        if next == ParallaxFollow::Column && self.niri_connected {
+            let col_span = self.config.parallax.column_span as usize;
+            let outputs: Vec<String> = self
+                .renderer
+                .snapshots()
+                .into_iter()
+                .map(|o| o.name)
+                .collect();
+            for name in outputs {
+                let progress = self.niri_state.progress(&name, col_span) as f32;
+                self.last_output_progress.insert(name.clone(), progress);
+                let _ = self.renderer.set_progress(
+                    Some(name),
+                    progress,
+                    Some(self.config.parallax.duration_ms),
+                );
+            }
+        }
+        Ok(())
     }
 
     fn effective_max_texture_size(&self) -> u32 {
@@ -1700,18 +1786,29 @@ impl ActorRunner {
         let scene_vis = scene.spec.visualizer.clone();
 
         self.video.stop();
-        let initial_video_frames = if has_video_layers {
+        let max_out_dim = self
+            .renderer
+            .snapshots()
+            .into_iter()
+            .map(|o| o.wallpaper.pixel_size.0.max(o.wallpaper.pixel_size.1))
+            .max()
+            .unwrap_or(2560);
+        let layered_tex_cap = ((max_out_dim as f32 * 1.35).ceil() as u32).clamp(2560, 4096);
+        let mut initial_frames = decode_static_layers_bounded(&scene.spec, layered_tex_cap)
+            .map_err(|e| e.to_string())?;
+        if has_video_layers {
             let video_layers = scene.spec.video_layers();
-            self.layered_video
-                .open_and_wait(&scene.path, &video_layers, Duration::from_secs(15))?
+            let video_frames = self
+                .layered_video
+                .open_and_wait(&scene.path, &video_layers, Duration::from_secs(15))?;
+            initial_frames.extend(video_frames);
         } else {
             self.layered_video.stop();
-            Vec::new()
-        };
+        }
 
         if let Err(err) =
             self.renderer
-                .apply_layered(scene.spec, initial_video_frames, preview, transition)
+                .apply_layered(scene.spec, initial_frames, preview, transition)
         {
             if has_video_layers {
                 self.layered_video.stop();
@@ -2496,6 +2593,11 @@ fn build_effective_transparent_apps(paths: &BgPickerPaths, configured: &[String]
         }
     }
     merged
+}
+
+fn read_parallax_follow_state(paths: &BgPickerPaths) -> Option<ParallaxFollow> {
+    let raw = fs::read_to_string(paths.parallax_follow_file()).ok()?;
+    raw.parse::<ParallaxFollow>().ok()
 }
 
 fn read_visualizer_enabled_state(paths: &BgPickerPaths) -> Option<bool> {

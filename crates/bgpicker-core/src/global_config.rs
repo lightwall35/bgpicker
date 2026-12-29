@@ -577,6 +577,25 @@ impl HooksSettings {
     }
 }
 
+/// Experimental mouse-X parallax tracking settings under `[parallax]`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MouseParallaxSettings {
+    pub follow: Option<crate::paths::ParallaxFollow>,
+    pub sensitivity: f32,
+    pub smooth_ms: u32,
+}
+
+impl Default for MouseParallaxSettings {
+    fn default() -> Self {
+        Self {
+            follow: None,
+            sensitivity: 1.0,
+            smooth_ms: 120,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 struct RawParallaxToml {
@@ -586,6 +605,9 @@ struct RawParallaxToml {
     mode_transition_ms: Option<u32>,
     transition_ms: Option<u32>,
     max_texture_size: Option<u32>,
+    follow: Option<String>,
+    mouse_sensitivity: Option<f32>,
+    mouse_smooth_ms: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -621,6 +643,7 @@ pub struct GlobalConfig {
     pub source: ConfigSource,
     pub paths: PathsSettings,
     pub parallax: ParallaxSettings,
+    pub mouse_parallax: MouseParallaxSettings,
     pub blur: BlurSettings,
     pub transition: TransitionSettings,
     pub configured_transition_type: Option<TransitionType>,
@@ -638,6 +661,7 @@ impl Default for GlobalConfig {
             source: ConfigSource::Default,
             paths: PathsSettings::default(),
             parallax: ParallaxSettings::default(),
+            mouse_parallax: MouseParallaxSettings::default(),
             blur: BlurSettings::default(),
             transition: TransitionSettings::default(),
             configured_transition_type: None,
@@ -675,6 +699,16 @@ impl GlobalConfig {
                 .max_texture_size
                 .unwrap_or(defaults_p.max_texture_size)
                 .clamp(1024, 16384),
+        };
+
+        let mouse_parallax = MouseParallaxSettings {
+            follow: raw
+                .parallax
+                .follow
+                .as_deref()
+                .and_then(|s| crate::paths::ParallaxFollow::from_str(s).ok()),
+            sensitivity: clamp_f32(raw.parallax.mouse_sensitivity.unwrap_or(1.0), 1.0, 0.1, 5.0),
+            smooth_ms: raw.parallax.mouse_smooth_ms.unwrap_or(120).clamp(0, 1000),
         };
 
         let configured_transition_type = match raw.transition.transition_type.as_deref() {
@@ -716,6 +750,7 @@ impl GlobalConfig {
             source: source_path.map(ConfigSource::Toml).unwrap_or(ConfigSource::Default),
             paths: raw.paths,
             parallax,
+            mouse_parallax,
             blur: raw.blur.normalized(),
             transition,
             configured_transition_type,
@@ -742,6 +777,7 @@ impl GlobalConfig {
                 .unwrap_or(ConfigSource::Default),
             paths: PathsSettings::default(),
             parallax: normalize_parallax(value),
+            mouse_parallax: MouseParallaxSettings::default(),
             blur: BlurSettings::default(),
             transition: normalize_transition(value),
             configured_transition_type,
@@ -993,6 +1029,9 @@ pub fn check_toml_warnings(text: &str) -> Result<Vec<String>, ConfigError> {
                 "mode_transition_ms",
                 "transition_ms",
                 "max_texture_size",
+                "follow",
+                "mouse_sensitivity",
+                "mouse_smooth_ms",
             ],
         ),
         (

@@ -28,8 +28,8 @@ pub use global_config::{
     check_toml_warnings, default_visualizer_palette, effective_transition_type, init_config_file,
     load_cava_palette, load_persisted_with_startup, parse_hex_rgba, set_runtime_transition,
     sync_runtime_transition_with_config, BlurSettings, ConfigSource, GlobalConfig, HooksSettings,
-    PathsSettings, PickerSettings, ResolvedMediaDirs, StartupSettings, VideoHwAccelPref,
-    VideoSettings, VisualizerSettings,
+    MouseParallaxSettings, PathsSettings, PickerSettings, ResolvedMediaDirs, StartupSettings,
+    VideoHwAccelPref, VideoSettings, VisualizerSettings,
 };
 pub use math::{clamp, file_url, geometry, mode_geometry, Geometry, ModeGeometry};
 pub use niri::{
@@ -38,13 +38,14 @@ pub use niri::{
 };
 pub use paths::{
     atomic_write, atomic_write_text, expand_user_path, resolve_project_dir, BackdropParallax,
-    BgPickerPaths, EngineKind, PathsError, PersistedState, VideoMode, WallpaperMode,
+    BgPickerPaths, EngineKind, ParallaxFollow, PathsError, PersistedState, VideoMode,
+    WallpaperMode,
 };
 pub use protocol::{
     read_picker_command, send_picker_command, write_picker_command, BackdropAction,
     ClearCacheReport, DaemonStatus, EngineAction, IpcClient, ModeAction, OutputStatus,
-    PickerCommand, PickerIpcClient, ProtocolError, Request, Response, ResponseData,
-    VideoModeAction, VisualizerAction,
+    ParallaxFollowAction, PickerCommand, PickerIpcClient, ProtocolError, Request, Response,
+    ResponseData, VideoModeAction, VisualizerAction,
 };
 pub use splash::{
     compute_scaled_size_120, cover_fill_to_xrgb8888, is_placeholder_pid_alive,

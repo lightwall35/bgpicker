@@ -15,6 +15,10 @@ duration_ms = 350
 mode_transition_ms = 500
 transition_ms = 350
 max_texture_size = 8192
+# Experimental parallax source: "column" (default, niri focused column) | "mouse" (global pointer X via evdev + wl_pointer calibration)
+# follow = "column"
+mouse_sensitivity = 1.0
+mouse_smooth_ms = 120
 
 [blur]
 passes = 3

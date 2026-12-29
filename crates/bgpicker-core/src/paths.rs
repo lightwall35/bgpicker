@@ -137,6 +137,48 @@ impl FromStr for EngineKind {
     }
 }
 
+/// Parallax tracking source (`~/.local/state/bgpicker/parallax-follow`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ParallaxFollow {
+    /// Follow focused niri column index (default).
+    #[default]
+    Column,
+    /// Experimental: follow global pointer horizontal X coordinate (`evdev` + `wl_pointer` calibration).
+    Mouse,
+}
+
+impl ParallaxFollow {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Column => "column",
+            Self::Mouse => "mouse",
+        }
+    }
+
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Column => Self::Mouse,
+            Self::Mouse => Self::Column,
+        }
+    }
+}
+
+impl FromStr for ParallaxFollow {
+    type Err = PathsError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "column" | "columns" | "niri" => Ok(Self::Column),
+            "mouse" | "pointer" | "cursor" => Ok(Self::Mouse),
+            other => Err(PathsError::InvalidValue {
+                field: "parallax-follow",
+                value: other.to_string(),
+            }),
+        }
+    }
+}
+
 /// Overview backdrop parallax toggle (`~/.local/state/bgpicker/backdrop_parallax`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -313,6 +355,10 @@ impl BgPickerPaths {
 
     pub fn backdrop_parallax_file(&self) -> PathBuf {
         self.state_dir.join("backdrop_parallax")
+    }
+
+    pub fn parallax_follow_file(&self) -> PathBuf {
+        self.state_dir.join("parallax-follow")
     }
 
     pub fn video_wallpaper_file(&self) -> PathBuf {

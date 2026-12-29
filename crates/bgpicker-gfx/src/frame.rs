@@ -229,7 +229,7 @@ impl FrameInput {
 
         let max_dim = max_texture_size.max(64);
         let img = if img.width() > max_dim || img.height() > max_dim {
-            img.resize(max_dim, max_dim, FilterType::Lanczos3)
+            img.resize(max_dim, max_dim, FilterType::Triangle)
         } else {
             img
         };

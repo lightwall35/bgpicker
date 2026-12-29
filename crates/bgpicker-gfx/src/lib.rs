@@ -37,6 +37,6 @@ pub use visualizer::{
     MAX_VISUALIZER_BARS, MAX_VISUALIZER_COLORS, VisualizerOrientation, VisualizerStyle,
 };
 pub use wayland::{
-    FrameModeTargets, LayerTargets, OutputSnapshot, RenderCommand, RendererHandle, SurfaceSnapshot,
-    WaylandRenderer, compute_scaled_size,
+    FrameModeTargets, LayerTargets, OutputSnapshot, PointerCalibrationCb, RenderCommand,
+    RendererHandle, SurfaceSnapshot, WaylandRenderer, compute_scaled_size,
 };

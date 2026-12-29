@@ -9,8 +9,8 @@ use bgpicker_core::{
 use bgpicker_gfx::layered::LayeredSceneSpec;
 use bgpicker_gfx::{
     FrameInput, FrameModeTargets, KawaseSettings, LayerTargets, OutputSnapshot,
-    ParallaxSettings as GfxParallaxSettings, RenderCommand, RendererHandle, StartupSplashSpec,
-    TransitionEffect, TransitionSpec, VisualizerStyle, WaylandRenderer,
+    ParallaxSettings as GfxParallaxSettings, PointerCalibrationCb, RenderCommand, RendererHandle,
+    StartupSplashSpec, TransitionEffect, TransitionSpec, VisualizerStyle, WaylandRenderer,
 };
 
 /// Converts core `BlurSettings` to `bgpicker-gfx` `KawaseSettings`.
@@ -112,6 +112,9 @@ pub trait RendererBackend: Send + Sync {
         kawase: KawaseSettings,
     ) -> Result<(), String>;
     fn set_overview_open(&self, _open: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn set_pointer_callback(&self, _cb: Option<PointerCalibrationCb>) -> Result<(), String> {
         Ok(())
     }
     fn trim_idle(&self) -> Result<(), String>;
@@ -286,6 +289,12 @@ impl RendererBackend for GfxRendererBackend {
     fn set_overview_open(&self, open: bool) -> Result<(), String> {
         self.handle
             .send(RenderCommand::SetOverviewOpen(open))
+            .map_err(|e| e.to_string())
+    }
+
+    fn set_pointer_callback(&self, cb: Option<PointerCalibrationCb>) -> Result<(), String> {
+        self.handle
+            .send(RenderCommand::SetPointerCallback(cb))
             .map_err(|e| e.to_string())
     }
 

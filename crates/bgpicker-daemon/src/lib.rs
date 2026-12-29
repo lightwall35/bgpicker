@@ -6,6 +6,7 @@ pub mod daemon;
 pub mod inotify;
 mod layered;
 pub mod ipc;
+pub mod mouse;
 pub mod renderer;
 pub mod video;
 pub mod video_worker;
