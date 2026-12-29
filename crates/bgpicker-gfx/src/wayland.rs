@@ -1097,6 +1097,14 @@ impl WaylandApp {
                         if out.wallpaper.has_media() {
                             out.wallpaper.pipeline.mark_dirty();
                         }
+                        if let Some(ref mut b) = out.backdrop {
+                            mark_layered_backdrop_video_frame(
+                                &mut b.pipeline,
+                                &mut b.needs_overview_sync,
+                                b.layered,
+                                self.active.overview_open,
+                            );
+                        }
                     }
                 }
             }
@@ -2402,6 +2410,27 @@ fn waiting_frame_expired(since: Instant, now: Instant) -> bool {
     now.saturating_duration_since(since) >= FRAME_CALLBACK_TIMEOUT
 }
 
+/// Schedules a layered backdrop redraw on incoming video frames only while the
+/// overview is open; while closed, defers the redraw until `SetOverviewOpen(true)`
+/// so idle desktop playback pays zero backdrop blur cost.
+#[inline]
+fn mark_layered_backdrop_video_frame(
+    pipeline: &mut LayerPipeline,
+    needs_overview_sync: &mut bool,
+    layered: bool,
+    overview_open: bool,
+) {
+    if !layered {
+        return;
+    }
+    if overview_open {
+        *needs_overview_sync = false;
+        pipeline.mark_dirty();
+    } else {
+        *needs_overview_sync = true;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2413,5 +2442,35 @@ mod tests {
         assert!(!waiting_frame_expired(start, start + Duration::from_millis(99)));
         assert!(waiting_frame_expired(start, start + FRAME_CALLBACK_TIMEOUT));
         assert!(waiting_frame_expired(start, start + Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn layered_video_frame_updates_backdrop_only_when_overview_open() {
+        let mut pipeline = LayerPipeline::new(LayerRole::Backdrop, true);
+        pipeline.mark_clean();
+        let mut needs_overview_sync = false;
+
+        // Overview closed: defer redraw to save GPU blur work.
+        mark_layered_backdrop_video_frame(&mut pipeline, &mut needs_overview_sync, true, false);
+        assert!(!pipeline.needs_redraw());
+        assert!(needs_overview_sync);
+
+        // Overview opens: deferred sync triggers redraw immediately, then subsequent frames redraw live.
+        if std::mem::take(&mut needs_overview_sync) {
+            pipeline.mark_dirty();
+        }
+        assert!(pipeline.needs_redraw());
+        assert!(!needs_overview_sync);
+
+        pipeline.mark_clean();
+        mark_layered_backdrop_video_frame(&mut pipeline, &mut needs_overview_sync, true, true);
+        assert!(pipeline.needs_redraw());
+        assert!(!needs_overview_sync);
+
+        // Non-layered backdrop slots are untouched.
+        pipeline.mark_clean();
+        mark_layered_backdrop_video_frame(&mut pipeline, &mut needs_overview_sync, false, true);
+        assert!(!pipeline.needs_redraw());
+        assert!(!needs_overview_sync);
     }
 }
