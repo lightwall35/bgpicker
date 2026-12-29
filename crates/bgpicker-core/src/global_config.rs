@@ -283,6 +283,8 @@ pub struct VisualizerSettings {
     pub use_cava_colors: bool,
     pub cava_config: Option<PathBuf>,
     pub colors: Vec<String>,
+    pub matugen_scheme: String,
+    pub matugen_prefer: String,
 }
 
 impl Default for VisualizerSettings {
@@ -310,6 +312,8 @@ impl Default for VisualizerSettings {
             use_cava_colors: true,
             cava_config: None,
             colors: Vec::new(),
+            matugen_scheme: crate::visualizer_palettes::DEFAULT_MATUGEN_SCHEME.to_string(),
+            matugen_prefer: crate::visualizer_palettes::DEFAULT_MATUGEN_PREFER.to_string(),
         }
     }
 }
@@ -350,6 +354,10 @@ impl VisualizerSettings {
         if self.colors.len() > 8 {
             self.colors.truncate(8);
         }
+        self.matugen_scheme =
+            crate::visualizer_palettes::normalize_matugen_scheme(&self.matugen_scheme);
+        self.matugen_prefer =
+            crate::visualizer_palettes::normalize_matugen_prefer(&self.matugen_prefer);
         self
     }
 
@@ -1025,6 +1033,8 @@ pub fn check_toml_warnings(text: &str) -> Result<Vec<String>, ConfigError> {
                 "use_cava_colors",
                 "cava_config",
                 "colors",
+                "matugen_scheme",
+                "matugen_prefer",
             ],
         ),
         (

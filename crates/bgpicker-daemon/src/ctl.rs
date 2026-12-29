@@ -93,6 +93,7 @@ pub enum CtlCommand {
     Visualizer {
         action: Option<VisualizerAction>,
     },
+    VisualizerPalettesPath,
     LayeredCatalog,
     Restore,
     Mode {
@@ -257,7 +258,7 @@ where
                 },
                 other => {
                     return Err(format!(
-                        "invalid visualizer action '{other}' (expected status|on|off|toggle|up|down|layer <N>|palette [toggle|scene|original]|reset)"
+                        "invalid visualizer action '{other}' (expected status|on|off|toggle|up|down|layer <N>|palette [toggle|scene|original|refresh|path]|reset)"
                     ))
                 }
             },
@@ -273,23 +274,30 @@ where
                 }
             }
             [cmd, arg] if matches!(cmd.as_str(), "palette" | "color" | "colors") => {
-                let action = match arg.as_str() {
-                    "toggle" => VisualizerAction::PaletteToggle,
-                    "scene" | "dedicated" | "custom" => VisualizerAction::PaletteScene,
-                    "original" | "default" | "cava" => VisualizerAction::PaletteOriginal,
+                match arg.as_str() {
+                    "path" | "file" => CtlCommand::VisualizerPalettesPath,
+                    "toggle" => CtlCommand::Visualizer {
+                        action: Some(VisualizerAction::PaletteToggle),
+                    },
+                    "scene" | "dedicated" | "custom" => CtlCommand::Visualizer {
+                        action: Some(VisualizerAction::PaletteScene),
+                    },
+                    "original" | "default" | "cava" | "common" => CtlCommand::Visualizer {
+                        action: Some(VisualizerAction::PaletteOriginal),
+                    },
+                    "refresh" | "regen" | "regenerate" => CtlCommand::Visualizer {
+                        action: Some(VisualizerAction::PaletteRefresh),
+                    },
                     other => {
                         return Err(format!(
-                            "invalid visualizer palette '{other}' (expected toggle|scene|original)"
+                            "invalid visualizer palette '{other}' (expected toggle|scene|original|refresh|path)"
                         ))
                     }
-                };
-                CtlCommand::Visualizer {
-                    action: Some(action),
                 }
             }
             _ => {
                 return Err(
-                    "usage: bgpickerctl visualizer [status|on|off|toggle|up|down|layer <N>|palette [toggle|scene|original]|reset]"
+                    "usage: bgpickerctl visualizer [status|on|off|toggle|up|down|layer <N>|palette [toggle|scene|original|refresh|path]|reset]"
                         .into(),
                 )
             }
@@ -798,7 +806,7 @@ Commands:
   start | startup | stop
   status [--json] [--no-start]
   apply-layered <scene-directory>
-  visualizer [status|on|off|toggle|up|down|layer <N>|palette [toggle|scene|original]|reset]
+  visualizer [status|on|off|toggle|up|down|layer <N>|palette [toggle|scene|original|refresh|path]|reset]
   layered-catalog
   apply-static <path> [--mode normal|parallax] [--keep-backdrop | --backdrop <on|off|keep>]
   restore
@@ -974,6 +982,9 @@ pub fn execute(global: CtlGlobalOpts, cmd: CtlCommand) -> Result<Option<String>,
             retire_simple_layers_best_effort(current == EngineKind::Simple, &paths, &project_dir);
             Ok(None)
         }
+        CtlCommand::VisualizerPalettesPath => Ok(Some(
+            paths.visualizer_palettes_file().to_string_lossy().into_owned(),
+        )),
         CtlCommand::Visualizer { action } => {
             ensure_daemon_live(&client, &paths, &project_dir, false)?;
             match action {

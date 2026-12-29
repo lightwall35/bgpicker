@@ -73,6 +73,7 @@ pub enum VisualizerAction {
     PaletteToggle,
     PaletteScene,
     PaletteOriginal,
+    PaletteRefresh,
 }
 
 /// Fine-grained override for how a foreground command affects overview backdrop parallax.

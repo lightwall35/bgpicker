@@ -153,6 +153,7 @@ check_dependencies() {
     for cmd in python3 magick ffmpeg; do
         command -v "$cmd" >/dev/null 2>&1 || missing_opt+=("$cmd")
     done
+    command -v matugen >/dev/null 2>&1 || missing_opt+=("matugen (optional, needed for auto per-wallpaper visualizer palettes)")
     command -v swaybg >/dev/null 2>&1 || missing_opt+=("swaybg (optional, needed for simple mode)")
     command -v niri >/dev/null 2>&1 || missing_opt+=("niri (Wayland compositor)")
 

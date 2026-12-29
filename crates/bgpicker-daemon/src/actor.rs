@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
@@ -11,7 +12,8 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 use bgpicker_core::catalog::{
-    cached_startup_placeholder_path, prepare_startup_placeholder,
+    cached_startup_placeholder_path, cached_video_thumbnail_path, image_thumbnail_cache_key,
+    prepare_image_thumbnail, prepare_startup_placeholder, prepare_video_thumbnail,
 };
 use bgpicker_core::config::BgPickerConfig;
 use bgpicker_core::niri::NiriState;
@@ -24,9 +26,10 @@ use bgpicker_core::protocol::{
     OutputStatus, Request, Response, ResponseData, VideoModeAction, VisualizerAction,
 };
 use bgpicker_core::{
-    effective_transition_type, load_persisted_with_startup, read_splash_header,
-    retire_startup_placeholders, set_runtime_transition, sync_runtime_transition_with_config,
-    write_splash_bin_from_packed, BlurSettings, GlobalConfig, ResolvedMediaDirs,
+    effective_transition_type, extract_matugen_palette, load_persisted_with_startup,
+    read_splash_header, retire_startup_placeholders, set_runtime_transition,
+    sync_runtime_transition_with_config, wallpaper_palette_key, write_splash_bin_from_packed,
+    BlurSettings, GlobalConfig, PaletteMediaKind, ResolvedMediaDirs, VisualizerPaletteStore,
 };
 pub use bgpicker_core::list_videos_sorted;
 use bgpicker_gfx::layered::{render_composite_rgba, LayeredSceneSpec, SceneVisualizerOverride};
@@ -76,6 +79,11 @@ pub enum ActorMsg {
         state: NiriState,
     },
     SettingsChanged,
+    PaletteExtracted {
+        key: String,
+        colors: Result<Vec<String>, String>,
+        force_overwrite: bool,
+    },
     Shutdown,
 }
 
@@ -281,6 +289,7 @@ impl DaemonActor {
 
         let snapshot = Arc::new(RwLock::new(init_snapshot));
         let (tx, rx) = mpsc::channel();
+        let self_tx = tx.clone();
 
         let handle = DaemonActorHandle {
             tx,
@@ -290,10 +299,19 @@ impl DaemonActor {
             renderer: Arc::clone(&renderer),
         };
 
+        let palette_store = match VisualizerPaletteStore::load(&paths.visualizer_palettes_file()) {
+            Ok(store) => store,
+            Err(err) => {
+                log::warn!("BgPicker: {err}");
+                VisualizerPaletteStore::default()
+            }
+        };
+
         let visualizer = VisualizerFeeder::new(Arc::clone(&renderer));
         let layered_video =
             LayeredVideoController::new(Arc::clone(&renderer), global_config.video.clone());
         let mut runner = ActorRunner {
+            self_tx,
             paths,
             project_dir,
             renderer,
@@ -305,6 +323,10 @@ impl DaemonActor {
             visualizer_layer_override: None,
             active_layered_layer_count: None,
             active_layered_visualizer: None,
+            active_layered_preview: None,
+            palette_store,
+            palette_in_flight: HashSet::new(),
+            palette_failed: HashSet::new(),
             state: persisted,
             global_config,
             config,
@@ -354,6 +376,7 @@ impl Drop for DaemonActor {
 }
 
 struct ActorRunner {
+    self_tx: Sender<ActorMsg>,
     paths: BgPickerPaths,
     project_dir: PathBuf,
     renderer: Arc<dyn RendererBackend>,
@@ -365,6 +388,10 @@ struct ActorRunner {
     visualizer_layer_override: Option<usize>,
     active_layered_layer_count: Option<usize>,
     active_layered_visualizer: Option<SceneVisualizerOverride>,
+    active_layered_preview: Option<PathBuf>,
+    palette_store: VisualizerPaletteStore,
+    palette_in_flight: HashSet<String>,
+    palette_failed: HashSet<String>,
     state: PersistedState,
     global_config: GlobalConfig,
     config: BgPickerConfig,
@@ -376,6 +403,14 @@ struct ActorRunner {
     startup_seed: Option<StartupSeedKind>,
     active_static_wallpaper: Option<PathBuf>,
     snapshot: Arc<RwLock<SharedStatusSnapshot>>,
+}
+
+#[derive(Debug, Clone)]
+struct ActivePaletteTarget {
+    key: String,
+    kind: PaletteMediaKind,
+    media_path: PathBuf,
+    preview_hint: Option<PathBuf>,
 }
 
 enum StartupSeedKind {
@@ -459,6 +494,14 @@ impl ActorRunner {
                             self.last_error = Some(err);
                         }
                     }
+                    self.publish_snapshot(false);
+                }
+                ActorMsg::PaletteExtracted {
+                    key,
+                    colors,
+                    force_overwrite,
+                } => {
+                    self.handle_palette_extracted(key, colors, force_overwrite);
                     self.publish_snapshot(false);
                 }
                 ActorMsg::NiriUpdate { connected, state } => {
@@ -683,6 +726,15 @@ impl ActorRunner {
         self.layered_video.update_settings(next.video.clone());
         if !self.paths.visualizer_state_file().exists() {
             self.visualizer_enabled = next.visualizer.enabled;
+        }
+        match VisualizerPaletteStore::load(&self.paths.visualizer_palettes_file()) {
+            Ok(store) => {
+                self.palette_store = store;
+                self.palette_failed.clear();
+            }
+            Err(err) => {
+                log::warn!("BgPicker: keeping previous visualizer palettes after reload error: {err}");
+            }
         }
         self.global_config = next;
         self.config = next_cfg;
@@ -1191,6 +1243,7 @@ impl ActorRunner {
         self.restored_once = true;
         self.active_layered_layer_count = None;
         self.active_layered_visualizer = None;
+        self.active_layered_preview = None;
         self.sync_visualizer();
 
         spawn_compat_blur_update(&self.paths, &canonical, &self.global_config.blur);
@@ -1479,6 +1532,7 @@ impl ActorRunner {
         self.restored_once = true;
         self.active_layered_layer_count = None;
         self.active_layered_visualizer = None;
+        self.active_layered_preview = None;
         self.sync_visualizer();
         if self.state.placeholder_cache {
             spawn_placeholder_cache_update(&self.paths, &canonical, true, splash_target);
@@ -1603,9 +1657,11 @@ impl ActorRunner {
         }
         self.active_layered_layer_count = Some(scene_layers);
         self.active_layered_visualizer = scene_vis;
+        self.active_layered_preview = Some(scene.preview.clone());
         self.state.engine = EngineKind::Layered;
-        self.sync_visualizer();
+        self.state.layered_wallpaper = Some(scene.path.clone());
         self.active_static_wallpaper = None;
+        self.sync_visualizer();
         atomic_write_text(
             &self.paths.layered_wallpaper_file(),
             &scene.path.to_string_lossy(),
@@ -1613,7 +1669,6 @@ impl ActorRunner {
         .map_err(|e| e.to_string())?;
         atomic_write_text(&self.paths.engine_file(), EngineKind::Layered.as_str())
             .map_err(|e| e.to_string())?;
-        self.state.layered_wallpaper = Some(scene.path);
         if mark_restored {
             self.restored_once = true;
         }
@@ -1667,6 +1722,150 @@ impl ActorRunner {
         Some(raw.clamp(1, count.max(1)))
     }
 
+    fn active_palette_target(&self) -> Option<ActivePaletteTarget> {
+        let dirs = self.media_dirs();
+        match self.state.engine {
+            EngineKind::Full => {
+                let path = self.state.current_wallpaper.clone()?;
+                let key = wallpaper_palette_key(PaletteMediaKind::Static, &path, &dirs);
+                Some(ActivePaletteTarget {
+                    key,
+                    kind: PaletteMediaKind::Static,
+                    media_path: path,
+                    preview_hint: None,
+                })
+            }
+            EngineKind::Video => {
+                let path = self.state.video_wallpaper.clone()?;
+                let key = wallpaper_palette_key(PaletteMediaKind::Video, &path, &dirs);
+                Some(ActivePaletteTarget {
+                    key,
+                    kind: PaletteMediaKind::Video,
+                    media_path: path,
+                    preview_hint: None,
+                })
+            }
+            EngineKind::Layered => {
+                let path = self.state.layered_wallpaper.clone()?;
+                let key = wallpaper_palette_key(PaletteMediaKind::Layered, &path, &dirs);
+                Some(ActivePaletteTarget {
+                    key,
+                    kind: PaletteMediaKind::Layered,
+                    media_path: path,
+                    preview_hint: self.active_layered_preview.clone(),
+                })
+            }
+            EngineKind::Simple => None,
+        }
+    }
+
+    fn resolve_dedicated_palette(&mut self) -> Option<Vec<String>> {
+        let target = self.active_palette_target()?;
+        if let Some(colors) = self.palette_store.get(&target.key) {
+            return Some(colors.to_vec());
+        }
+
+        // One-time migration for legacy layered `scene.json` files that still carry `visualizer.colors`.
+        if target.kind == PaletteMediaKind::Layered {
+            if let Some(legacy_colors) = self
+                .active_layered_visualizer
+                .as_ref()
+                .and_then(|v| v.colors.as_ref())
+                .filter(|c| !c.is_empty())
+                .cloned()
+            {
+                let file = self.paths.visualizer_palettes_file();
+                match self
+                    .palette_store
+                    .insert_if_absent_and_save(&file, &target.key, legacy_colors.clone())
+                {
+                    Ok((effective, _)) => return Some(effective),
+                    Err(err) => {
+                        log::warn!(
+                            "BgPicker: failed to persist migrated layered palette '{}': {err}",
+                            target.key
+                        );
+                        return Some(legacy_colors);
+                    }
+                }
+            }
+        }
+
+        // Not yet in unified palette file: spawn a single one-shot Matugen extraction.
+        if !self.palette_in_flight.contains(&target.key)
+            && !self.palette_failed.contains(&target.key)
+        {
+            self.spawn_matugen_extraction(target, false);
+        }
+        None
+    }
+
+    fn spawn_matugen_extraction(&mut self, target: ActivePaletteTarget, force_overwrite: bool) {
+        let key = target.key.clone();
+        let key_on_err = key.clone();
+        self.palette_in_flight.insert(key.clone());
+        let tx = self.self_tx.clone();
+        let cache_dir = self.paths.cache_dir.clone();
+        let scheme = self.global_config.visualizer.matugen_scheme.clone();
+        let prefer = self.global_config.visualizer.matugen_prefer.clone();
+
+        if let Err(err) = thread::Builder::new()
+            .name("bgpicker-matugen".into())
+            .spawn(move || {
+                let colors = resolve_matugen_source_image(&target, &cache_dir)
+                    .and_then(|img| extract_matugen_palette(&img, &scheme, &prefer));
+                let _ = tx.send(ActorMsg::PaletteExtracted {
+                    key,
+                    colors,
+                    force_overwrite,
+                });
+            })
+        {
+            self.palette_in_flight.remove(&key_on_err);
+            log::warn!("BgPicker: failed to spawn matugen thread: {err}");
+        }
+    }
+
+    fn handle_palette_extracted(
+        &mut self,
+        key: String,
+        colors: Result<Vec<String>, String>,
+        force_overwrite: bool,
+    ) {
+        self.palette_in_flight.remove(&key);
+        match colors {
+            Ok(extracted) => {
+                self.palette_failed.remove(&key);
+                let file = self.paths.visualizer_palettes_file();
+                let save_res = if force_overwrite {
+                    self.palette_store
+                        .upsert_and_save(&file, &key, extracted)
+                        .map(|_| ())
+                } else {
+                    self.palette_store
+                        .insert_if_absent_and_save(&file, &key, extracted)
+                        .map(|_| ())
+                };
+                if let Err(err) = save_res {
+                    log::warn!("BgPicker: failed to save matugen palette for '{key}': {err}");
+                    return;
+                }
+                if self.visualizer_enabled
+                    && self.visualizer_scene_palette
+                    && self
+                        .active_palette_target()
+                        .is_some_and(|t| t.key == key)
+                {
+                    self.sync_visualizer();
+                }
+            }
+            Err(err) => {
+                log::warn!("BgPicker: matugen palette extraction failed for '{key}': {err}");
+                self.palette_failed.insert(key);
+            }
+        }
+    }
+
     fn sync_visualizer(&mut self) {
         if self.state.engine == EngineKind::Simple || !self.visualizer_enabled {
             self.visualizer.stop();
@@ -1676,6 +1875,12 @@ impl ActorRunner {
             });
             return;
         }
+
+        let dedicated_colors = if self.visualizer_scene_palette {
+            self.resolve_dedicated_palette()
+        } else {
+            None
+        };
 
         let cfg = &self.global_config.visualizer;
         let scene_vis = (self.state.engine == EngineKind::Layered)
@@ -1690,12 +1895,7 @@ impl ActorRunner {
             .and_then(|v| v.max_height)
             .unwrap_or(cfg.max_height)
             .clamp(10, 100);
-        let scene_colors = if self.visualizer_scene_palette {
-            scene_vis.and_then(|v| v.colors.as_deref())
-        } else {
-            None
-        };
-        let palette = cfg.resolve_palette(scene_colors, &self.paths.home_dir);
+        let palette = cfg.resolve_palette(dedicated_colors.as_deref(), &self.paths.home_dir);
 
         let mut style = VisualizerStyle {
             enabled: true,
@@ -1802,6 +2002,25 @@ impl ActorRunner {
             VisualizerAction::PaletteOriginal => {
                 self.visualizer_scene_palette = false;
                 atomic_write_text(&self.paths.visualizer_palette_file(), "original")
+                    .map_err(|e| e.to_string())?;
+            }
+            VisualizerAction::PaletteRefresh => {
+                let target = self.active_palette_target().ok_or_else(|| {
+                    "BgPicker: no active wallpaper available for Matugen palette refresh"
+                        .to_string()
+                })?;
+                let src = resolve_matugen_source_image(&target, &self.paths.cache_dir)?;
+                let colors = extract_matugen_palette(
+                    &src,
+                    &self.global_config.visualizer.matugen_scheme,
+                    &self.global_config.visualizer.matugen_prefer,
+                )?;
+                let file = self.paths.visualizer_palettes_file();
+                self.palette_store
+                    .upsert_and_save(&file, &target.key, colors)?;
+                self.palette_failed.remove(&target.key);
+                self.visualizer_scene_palette = true;
+                atomic_write_text(&self.paths.visualizer_palette_file(), "scene")
                     .map_err(|e| e.to_string())?;
             }
         }
@@ -2203,8 +2422,54 @@ fn read_visualizer_scene_palette_state(paths: &BgPickerPaths) -> Option<bool> {
     let raw = fs::read_to_string(paths.visualizer_palette_file()).ok()?;
     match raw.trim().to_ascii_lowercase().as_str() {
         "scene" | "custom" | "dedicated" => Some(true),
-        "original" | "default" | "cava" => Some(false),
+        "original" | "default" | "cava" | "common" => Some(false),
         _ => None,
+    }
+}
+
+fn resolve_matugen_source_image(
+    target: &ActivePaletteTarget,
+    cache_dir: &Path,
+) -> Result<PathBuf, String> {
+    match target.kind {
+        PaletteMediaKind::Static => {
+            if let Ok(resolved) = fs::canonicalize(&target.media_path) {
+                if let Ok(key) = image_thumbnail_cache_key(&resolved) {
+                    let thumb = cache_dir.join("image-thumbnails").join(format!("{key}.jpg"));
+                    if thumb.is_file() {
+                        return Ok(thumb);
+                    }
+                }
+            }
+            let ext = target
+                .media_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            let matugen_native = matches!(
+                ext.as_deref(),
+                Some("jpg" | "jpeg" | "png" | "webp" | "bmp" | "gif")
+            );
+            if matugen_native && target.media_path.is_file() {
+                Ok(target.media_path.clone())
+            } else {
+                prepare_image_thumbnail(&target.media_path, cache_dir).map_err(|e| e.to_string())
+            }
+        }
+        PaletteMediaKind::Video => {
+            if let Some(cached) = cached_video_thumbnail_path(&target.media_path, cache_dir) {
+                return Ok(cached);
+            }
+            prepare_video_thumbnail(&target.media_path, cache_dir).map_err(|e| e.to_string())
+        }
+        PaletteMediaKind::Layered => {
+            if let Some(ref preview) = target.preview_hint {
+                if preview.is_file() {
+                    return Ok(preview.clone());
+                }
+            }
+            Scene::load(&target.media_path).map(|scene| scene.preview)
+        }
     }
 }
 

@@ -81,7 +81,12 @@ bar_gap = 5.0
 bar_radius = 1.5
 idle_bar_height = 2.0
 opacity = 0.95
-# When scene.json / `colors` is unset (or in original palette mode), reads gradient colors from ~/.config/cava/config
+# Dedicated per-wallpaper palettes are auto-extracted once via Matugen and stored centrally in
+# ~/.config/bgpicker/visualizer-palettes.toml (editable with live hot-reload; toggle dedicated vs common via Mod+Z / `bgpickerctl visualizer palette toggle`).
+matugen_scheme = "scheme-tonal-spot"
+# "default" uses Matugen's top-scored dominant color (--source-color-index 0); also supports "less-saturation", "saturation", "darkness", "lightness", "value"
+matugen_prefer = "default"
+# Common/fallback palette: when in original/common palette mode (or before extraction), reads gradient colors from ~/.config/cava/config
 use_cava_colors = true
 # cava_config = "~/.config/cava/config"
 # colors = ["#2F8F1B", "#63A635", "#6AAE23", "#7CB828", "#7EAD55", "#C1F682", "#D9E77A", "#E6EDBB"]

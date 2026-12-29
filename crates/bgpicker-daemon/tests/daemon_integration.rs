@@ -15,7 +15,7 @@ use bgpicker_core::paths::{
 };
 use bgpicker_core::protocol::{
     read_picker_command, write_response, BackdropAction, BackdropOverride, EngineAction, IpcClient,
-    ModeAction, PickerCommand, Request, Response, ResponseData, VideoModeAction,
+    ModeAction, PickerCommand, Request, Response, ResponseData, VideoModeAction, VisualizerAction,
 };
 use bgpicker_daemon::ctl::{parse_args, CtlCommand, PickerAction, VideoSubcommand};
 use bgpicker_daemon::daemon::{DaemonInstance, DaemonOptions};
@@ -24,7 +24,7 @@ use bgpicker_daemon::video::{RealVideoBackend, VideoBackend, VideoReadyFrame};
 use bgpicker_gfx::layered::LayeredSceneSpec;
 use bgpicker_gfx::{
     FrameInput, FrameModeTargets, KawaseSettings, LayerRole, LayerTargets, OutputSnapshot,
-    ParallaxSettings, SurfaceSnapshot, TransitionEffect, TransitionSpec,
+    ParallaxSettings, SurfaceSnapshot, TransitionEffect, TransitionSpec, VisualizerStyle,
 };
 
 struct TempDir {
@@ -110,6 +110,7 @@ enum RecordedRenderOp {
 struct MockRenderer {
     ops: Mutex<Vec<RecordedRenderOp>>,
     outputs: Mutex<Vec<OutputSnapshot>>,
+    visualizer_style: Mutex<Option<VisualizerStyle>>,
     trim_calls: AtomicU64,
 }
 
@@ -117,6 +118,7 @@ impl MockRenderer {
     fn new() -> Self {
         Self {
             ops: Mutex::new(Vec::new()),
+            visualizer_style: Mutex::new(None),
             trim_calls: AtomicU64::new(0),
             outputs: Mutex::new(vec![OutputSnapshot {
                 name: "DP-1".into(),
@@ -148,6 +150,10 @@ impl MockRenderer {
 
     fn take_ops(&self) -> Vec<RecordedRenderOp> {
         std::mem::take(&mut *self.ops.lock().unwrap())
+    }
+
+    fn last_visualizer_style(&self) -> Option<VisualizerStyle> {
+        self.visualizer_style.lock().unwrap().clone()
     }
 }
 
@@ -205,6 +211,11 @@ impl RendererBackend for MockRenderer {
     }
 
     fn push_video_frame(&self, _frame: FrameInput, _sync_backdrop: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_visualizer_style(&self, style: VisualizerStyle) -> Result<(), String> {
+        *self.visualizer_style.lock().unwrap() = Some(style);
         Ok(())
     }
 
@@ -3954,4 +3965,221 @@ fn reapplying_same_static_wallpaper_skips_transition_animation() {
     );
 
     daemon.shutdown();
+}
+
+#[test]
+fn matugen_visualizer_palette_runs_once_and_respects_manual_edits_and_toggle() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Verify new CLI palette subcommands parse cleanly.
+    let (_, parsed_refresh) =
+        parse_args(["visualizer", "palette", "refresh"].into_iter().map(String::from)).unwrap();
+    assert_eq!(
+        parsed_refresh,
+        CtlCommand::Visualizer {
+            action: Some(VisualizerAction::PaletteRefresh),
+        }
+    );
+    let (_, parsed_path) =
+        parse_args(["visualizer", "palette", "path"].into_iter().map(String::from)).unwrap();
+    assert_eq!(parsed_path, CtlCommand::VisualizerPalettesPath);
+
+    let tmp = TempDir::new("matugen-pal");
+    let paths = isolated_paths(tmp.path());
+    let project = tmp.path().join("project");
+    let wp_dir = project.join("wallpapers");
+    fs::create_dir_all(&wp_dir).unwrap();
+    let img_a = wp_dir.join("alpha.png");
+    let img_b = wp_dir.join("beta.png");
+    write_tiny_png(&img_a);
+    write_tiny_png(&img_b);
+    let img_a_canon = fs::canonicalize(&img_a).unwrap();
+
+    // Configure an explicit common palette so toggling scene vs original is unmistakable.
+    fs::create_dir_all(&paths.config_dir).unwrap();
+    fs::write(
+        paths.config_file(),
+        "[visualizer]\nenabled = true\nuse_cava_colors = false\ncolors = [\"#00FF00\", \"#00AA00\"]\n",
+    )
+    .unwrap();
+
+    let count_file = tmp.path().join("matugen-count.txt");
+    let mock_matugen = tmp.path().join("mock-matugen.sh");
+    let script = format!(
+        r##"#!/bin/sh
+target=""
+for arg in "$@"; do
+  target="$arg"
+done
+if [ "$target" = "{img_a}" ]; then
+  echo 1 >> "{count}"
+fi
+cat <<'JSON'
+{{
+  "palettes": {{
+    "primary": {{
+      "30": {{"color": "#112233"}},
+      "40": {{"color": "#223344"}},
+      "50": {{"color": "#334455"}},
+      "60": {{"color": "#445566"}},
+      "70": {{"color": "#556677"}},
+      "80": {{"color": "#667788"}}
+    }},
+    "tertiary": {{
+      "80": {{"color": "#778899"}},
+      "90": {{"color": "#8899AA"}}
+    }}
+  }}
+}}
+JSON
+"##,
+        img_a = img_a_canon.display(),
+        count = count_file.display(),
+    );
+    fs::write(&mock_matugen, script).unwrap();
+    fs::set_permissions(&mock_matugen, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let prev_env = std::env::var_os("BGPICKER_MATUGEN");
+    // SAFETY: test restores BGPICKER_MATUGEN before returning and scopes counting to its own TempDir image.
+    unsafe { std::env::set_var("BGPICKER_MATUGEN", &mock_matugen) };
+
+    let renderer = Arc::new(MockRenderer::new());
+    let video = Arc::new(MockVideo::new());
+    let mut daemon = DaemonInstance::start_with_backends(
+        DaemonOptions {
+            paths: paths.clone(),
+            project_dir: project.clone(),
+            restore_on_start: false,
+            enable_niri: false,
+            enable_settings_watch: false,
+        },
+        renderer.clone(),
+        video,
+    )
+    .unwrap();
+    let client = IpcClient::new(daemon.socket_path());
+
+    // 1. Applying img_a triggers one-shot Matugen extraction and persists into visualizer-palettes.toml.
+    let resp = client
+        .call(&Request::ApplyStatic {
+            path: img_a.clone(),
+            mode: Some(WallpaperMode::Normal),
+            instant: true,
+            backdrop: BackdropOverride::Auto,
+        })
+        .unwrap();
+    assert!(resp.ok, "{resp:?}");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let expected_first = [0x11 as f32 / 255.0, 0x22 as f32 / 255.0, 0x33 as f32 / 255.0, 1.0];
+    while Instant::now() < deadline {
+        if let Some(style) = renderer.last_visualizer_style() {
+            if style.enabled
+                && style.color_count == 8
+                && (style.colors[0][0] - expected_first[0]).abs() < 0.01
+                && (style.colors[0][2] - expected_first[2]).abs() < 0.01
+            {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let style = renderer.last_visualizer_style().expect("visualizer style");
+    assert_eq!(style.color_count, 8);
+    assert!((style.colors[0][0] - expected_first[0]).abs() < 0.01);
+    let palettes_text = fs::read_to_string(paths.visualizer_palettes_file()).unwrap();
+    assert!(
+        palettes_text.contains("\"static/alpha.png\""),
+        "expected static/alpha.png entry in unified file: {palettes_text}"
+    );
+    let runs_after_first = fs::read_to_string(&count_file)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(runs_after_first, 1, "Matugen must run exactly once for alpha.png");
+
+    // 2. Switching away to img_b and back to img_a MUST reuse the stored palette without re-running Matugen.
+    assert!(client
+        .call(&Request::ApplyStatic {
+            path: img_b,
+            mode: Some(WallpaperMode::Normal),
+            instant: true,
+            backdrop: BackdropOverride::Auto,
+        })
+        .unwrap()
+        .ok);
+    assert!(client
+        .call(&Request::ApplyStatic {
+            path: img_a.clone(),
+            mode: Some(WallpaperMode::Normal),
+            instant: true,
+            backdrop: BackdropOverride::Auto,
+        })
+        .unwrap()
+        .ok);
+    thread::sleep(Duration::from_millis(120));
+    let runs_after_return = fs::read_to_string(&count_file)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(
+        runs_after_return, 1,
+        "returning to alpha.png must NOT re-run Matugen"
+    );
+
+    // 3. Mod+Z (`PaletteToggle`) toggles between dedicated palette and common palette.
+    let resp = client
+        .call(&Request::Visualizer {
+            action: VisualizerAction::PaletteToggle,
+        })
+        .unwrap();
+    assert!(resp.ok, "{resp:?}");
+    let common_style = renderer.last_visualizer_style().unwrap();
+    assert_eq!(common_style.color_count, 2);
+    assert!((common_style.colors[0][1] - 1.0).abs() < 0.01); // #00FF00
+
+    let resp = client
+        .call(&Request::Visualizer {
+            action: VisualizerAction::PaletteToggle,
+        })
+        .unwrap();
+    assert!(resp.ok, "{resp:?}");
+    let back_style = renderer.last_visualizer_style().unwrap();
+    assert_eq!(back_style.color_count, 8);
+    assert!((back_style.colors[0][0] - expected_first[0]).abs() < 0.01);
+
+    // 4. Manual edits to visualizer-palettes.toml take effect on reload and are preserved.
+    fs::write(
+        paths.visualizer_palettes_file(),
+        "[palettes]\n\"static/alpha.png\" = [\"#FF0000\", \"#FFFF00\"]\n",
+    )
+    .unwrap();
+    assert!(client.call(&Request::ReloadSettings).unwrap().ok);
+    let manual_style = renderer.last_visualizer_style().unwrap();
+    assert_eq!(manual_style.color_count, 2);
+    assert!((manual_style.colors[0][0] - 1.0).abs() < 0.01);
+    assert!(manual_style.colors[0][1] < 0.01);
+
+    // 5. Explicit `PaletteRefresh` re-runs Matugen on demand and updates the unified file.
+    let resp = client
+        .call(&Request::Visualizer {
+            action: VisualizerAction::PaletteRefresh,
+        })
+        .unwrap();
+    assert!(resp.ok, "{resp:?}");
+    let refreshed_style = renderer.last_visualizer_style().unwrap();
+    assert_eq!(refreshed_style.color_count, 8);
+    assert!((refreshed_style.colors[0][0] - expected_first[0]).abs() < 0.01);
+    let runs_after_refresh = fs::read_to_string(&count_file)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(runs_after_refresh, 2);
+
+    daemon.shutdown();
+    match prev_env {
+        Some(v) => unsafe { std::env::set_var("BGPICKER_MATUGEN", v) },
+        None => unsafe { std::env::remove_var("BGPICKER_MATUGEN") },
+    }
 }

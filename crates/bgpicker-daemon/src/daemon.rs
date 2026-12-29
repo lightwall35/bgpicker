@@ -131,7 +131,7 @@ impl DaemonInstance {
             let watch_actor = actor_handle.clone();
             match SettingsWatcher::spawn_for_names(
                 &opts.paths.config_dir,
-                &["config.toml", "settings.json"],
+                &["config.toml", "settings.json", "visualizer-palettes.toml"],
                 move || {
                     watch_actor.notify_settings_changed();
                 },

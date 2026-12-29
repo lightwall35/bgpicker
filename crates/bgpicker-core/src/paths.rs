@@ -250,6 +250,11 @@ impl BgPickerPaths {
         self.config_dir.join("settings.json")
     }
 
+    /// Unified per-wallpaper dedicated audio visualizer palettes file (`visualizer-palettes.toml`).
+    pub fn visualizer_palettes_file(&self) -> PathBuf {
+        self.config_dir.join("visualizer-palettes.toml")
+    }
+
     pub fn transition_state_file(&self) -> PathBuf {
         self.state_dir.join("transition")
     }

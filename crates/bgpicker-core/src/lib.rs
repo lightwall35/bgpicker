@@ -9,6 +9,7 @@ pub mod niri;
 pub mod paths;
 pub mod protocol;
 pub mod splash;
+pub mod visualizer_palettes;
 
 pub use catalog::{
     build_bundle, build_image_catalog, build_video_catalog, cached_startup_placeholder_path,
@@ -52,4 +53,9 @@ pub use splash::{
     resolve_startup_placeholders, retire_startup_placeholders, stop_placeholder_pid_file, try_acquire_splash_lock, try_load_bgpx_exact_into_memfd,
     write_pixels_to_memfd, write_splash_bin_from_packed, MemfdBuffer, SplashInstanceLock,
     SPLASH_BIN_MAGIC, SPLASH_HEADER_BYTES,
+};
+pub use visualizer_palettes::{
+    extract_matugen_palette, normalize_hex_color, normalize_matugen_prefer,
+    normalize_matugen_scheme, parse_matugen_json, sanitize_palette_colors, wallpaper_palette_key,
+    PaletteMediaKind, VisualizerPaletteStore, DEFAULT_MATUGEN_PREFER, DEFAULT_MATUGEN_SCHEME,
 };
